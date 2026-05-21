@@ -3648,3 +3648,37 @@ int64_t libcubwt_unbwt_device(void * device_storage, const uint8_t * T, uint8_t 
 {
     return libcubwt_unbwt_impl(device_storage, T, U, n, freq, i, cudaMemcpyDeviceToDevice, cudaMemcpyDeviceToDevice);
 }
+
+int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T, uint8_t ** U, const int64_t * n, const int64_t * primary_indexes, int64_t count)
+{
+    if ((device_storages == NULL) || (T == NULL) || (U == NULL) || (n == NULL) || (primary_indexes == NULL) || (count < 0))
+    {
+        return LIBCUBWT_BAD_PARAMETER;
+    }
+
+    for (int64_t chunk = 0; chunk < count; chunk += 1)
+    {
+        LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storages[chunk];
+        if ((storage == NULL) || (T[chunk] == NULL) || (U[chunk] == NULL) || (n[chunk] < 128 * 1024) || (primary_indexes[chunk] <= 0) || (primary_indexes[chunk] > n[chunk]))
+        {
+            return LIBCUBWT_BAD_PARAMETER;
+        }
+    }
+
+    for (int64_t chunk = 0; chunk < count; chunk += 1)
+    {
+        int64_t status = libcubwt_unbwt_device(
+            device_storages[chunk],
+            T[chunk],
+            U[chunk],
+            n[chunk],
+            NULL,
+            (int32_t)primary_indexes[chunk]);
+        if (status != LIBCUBWT_NO_ERROR)
+        {
+            return status;
+        }
+    }
+
+    return LIBCUBWT_NO_ERROR;
+}

@@ -143,6 +143,18 @@ extern "C" {
     */
     int64_t libcubwt_unbwt_device(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i);
 
+    /**
+    * Reconstructs original strings from multiple device-resident BWT buffers using caller-provided storage objects.
+    * @param device_storages [0..count-1] Previously allocated storage objects, one per string.
+    * @param T [0..count-1] Input transformed strings in device memory.
+    * @param U [0..count-1] Output strings in device memory.
+    * @param n [0..count-1] Input lengths.
+    * @param primary_indexes [0..count-1] Primary indexes.
+    * @param count Number of strings to inverse transform.
+    * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
+    */
+    int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T, uint8_t ** U, const int64_t * n, const int64_t * primary_indexes, int64_t count);
+
 #ifdef __cplusplus
 }
 #endif
