@@ -3458,6 +3458,253 @@ static bool libcubwt_rank_segments(
     return max_count > staging_size;
 }
 
+enum LIBCUBWT_UNBWT_PHASE
+{
+    LIBCUBWT_UNBWT_PHASE_BEGIN = 0,
+    LIBCUBWT_UNBWT_PHASE_SURVEY,
+    LIBCUBWT_UNBWT_PHASE_RANK,
+    LIBCUBWT_UNBWT_PHASE_COPY,
+    LIBCUBWT_UNBWT_PHASE_DONE,
+    LIBCUBWT_UNBWT_PHASE_ERROR,
+};
+
+struct LIBCUBWT_UNBWT_STATE
+{
+    const uint8_t * T;
+    uint8_t * U;
+    int64_t n;
+    int32_t i;
+    cudaError_t status;
+    LIBCUBWT_UNBWT_PHASE phase;
+
+    int64_t num_descriptors;
+    int64_t aligned_n;
+    int64_t num_segments;
+    size_t device_batched_memcpy_temp_storage_size;
+    uint32_t staging_size;
+    bool overflow;
+
+    uint8_t * device_L;
+    uint32_t * device_LF;
+    uint32_t * device_offsets;
+    void * device_batched_memcpy_temp_storage;
+    uint2 * device_segments_positions;
+    uint2 * device_segments_surveys;
+    uint64_t * device_batched_memcpy_from;
+    uint32_t * device_batched_memcpy_to;
+    uint32_t * device_batched_memcpy_size;
+    uint8_t * device_staging_area;
+};
+
+static LIBCUBWT_UNBWT_STATE libcubwt_make_unbwt_state(const uint8_t * T, uint8_t * U, int64_t n, int64_t primary_index)
+{
+    LIBCUBWT_UNBWT_STATE state;
+    memset(&state, 0, sizeof(state));
+    state.T = T;
+    state.U = U;
+    state.n = n;
+    state.i = (int32_t)primary_index;
+    state.status = cudaSuccess;
+    state.phase = LIBCUBWT_UNBWT_PHASE_BEGIN;
+    return state;
+}
+
+static cudaError_t libcubwt_unbwt_state_query_batched_copy_temp(LIBCUBWT_UNBWT_STATE * state)
+{
+    uint8_t *  d_staging        = NULL;
+    uint64_t * d_memcpy_from    = NULL;
+    uint32_t * d_memcpy_to      = NULL;
+    uint32_t * d_memcpy_size    = NULL;
+
+    OffsetToPointerOperator<uint8_t, uint64_t> memcpy_from_operator { d_staging };
+    OffsetToPointerOperator<uint8_t, uint32_t> memcpy_to_operator   { d_staging };
+
+    thrust::transform_iterator<OffsetToPointerOperator<uint8_t, uint64_t>, uint64_t *> memcpy_from_iterator (d_memcpy_from, memcpy_from_operator);
+    thrust::transform_iterator<OffsetToPointerOperator<uint8_t, uint32_t>, uint32_t *> memcpy_to_iterator   (d_memcpy_to  , memcpy_to_operator  );
+
+    state->device_batched_memcpy_temp_storage_size = 0;
+
+    cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceCopy::Batched(
+        NULL, state->device_batched_memcpy_temp_storage_size,
+        memcpy_from_iterator,
+        memcpy_to_iterator,
+        d_memcpy_size,
+        (uint32_t)state->num_segments));
+
+    state->device_batched_memcpy_temp_storage_size = (state->device_batched_memcpy_temp_storage_size + (size_t)1023) & (size_t)(-1024);
+    return status;
+}
+
+static cudaError_t libcubwt_unbwt_state_begin(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_UNBWT_STATE * state)
+{
+    cudaError_t status = cudaSuccess;
+
+    if ((storage == NULL) || (state->T == NULL) || (state->U == NULL) || (state->n < 128 * 1024) || (state->i <= 0) || (state->i > state->n) || (state->n > 5 * storage->max_length))
+    {
+        state->status = cudaErrorInvalidValue;
+        state->phase = LIBCUBWT_UNBWT_PHASE_ERROR;
+        return state->status;
+    }
+
+    state->num_descriptors = (state->n + 1 + storage->cuda_block_threads * 16 - 1) / (storage->cuda_block_threads * 16);
+    state->aligned_n = state->num_descriptors * (storage->cuda_block_threads * 16);
+    state->num_segments = std::min(storage->device_multiprocessor_max_threads * storage->device_multiprocessor_count, ((int32_t)(state->n + 1) / 48) & (-128));
+
+    if (state->aligned_n >= 1023 * 1024 * 1024)
+    {
+        state->status = cudaErrorInvalidValue;
+        state->phase = LIBCUBWT_UNBWT_PHASE_ERROR;
+        return state->status;
+    }
+
+    status = libcubwt_unbwt_state_query_batched_copy_temp(state);
+    if (status != cudaSuccess)
+    {
+        state->status = status;
+        state->phase = LIBCUBWT_UNBWT_PHASE_ERROR;
+        return status;
+    }
+
+    uint8_t * device_alloc = (uint8_t *)storage->device_storage;
+    state->device_L = (uint8_t *)device_alloc; device_alloc += state->aligned_n;
+    state->device_LF = (uint32_t *)device_alloc; device_alloc += state->aligned_n * sizeof(uint32_t);
+    state->device_offsets = (uint32_t *)device_alloc; device_alloc += ALPHABET_SIZE * sizeof(uint32_t);
+
+    state->device_batched_memcpy_temp_storage = device_alloc;
+    state->device_segments_positions = (uint2 *)(device_alloc + state->device_batched_memcpy_temp_storage_size);
+    state->device_segments_surveys = (uint2 *)(state->device_segments_positions + state->num_segments);
+    state->device_batched_memcpy_from = (uint64_t *)(state->device_segments_surveys + state->num_segments);
+    state->device_batched_memcpy_to = (uint32_t *)(state->device_batched_memcpy_from + state->num_segments);
+    state->device_batched_memcpy_size = (uint32_t *)(state->device_batched_memcpy_to + state->num_segments);
+
+    device_alloc += std::max(state->num_descriptors * ALPHABET_SIZE * sizeof(uint32_t), state->device_batched_memcpy_temp_storage_size + state->num_segments * (8 + 4) * sizeof(uint32_t));
+
+    if ((size_t)(device_alloc - (uint8_t *)storage->device_storage) > storage->device_storage_size)
+    {
+        state->status = cudaErrorMemoryAllocation;
+        state->phase = LIBCUBWT_UNBWT_PHASE_ERROR;
+        return state->status;
+    }
+
+    state->device_staging_area = (uint8_t *)(state->device_batched_memcpy_size + state->num_segments);
+    uint8_t * device_staging_end = (uint8_t *)storage->device_storage + storage->device_storage_size;
+    state->staging_size = (uint32_t)(((device_staging_end - state->device_staging_area) / state->num_segments) & (-16));
+
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->device_L, state->T, (size_t)(state->i), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->device_L + state->i + 1, state->T + state->i, (size_t)(state->n - state->i), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(state->device_L + state->i + 0, 0, 1, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(state->device_L + state->n + 1, 255, (size_t)(state->aligned_n - state->n - 1), storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(state->device_offsets, 0, (1 + state->num_descriptors) * ALPHABET_SIZE * sizeof(uint32_t), storage->cuda_stream), status);
+
+    if (status == cudaSuccess)
+    {
+        int64_t n_histogram_blocks = std::min((uint32_t)state->num_descriptors, (storage->device_multiprocessor_max_threads / storage->cuda_block_threads) * storage->device_multiprocessor_count);
+        libcubwt_compute_histogram_offsets<<<(uint32_t)n_histogram_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(state->device_L, (uint32_t)state->aligned_n, state->device_offsets);
+        libcubwt_compute_LF_mapping<<<(uint32_t)state->num_descriptors, storage->cuda_block_threads, 0, storage->cuda_stream>>>(state->device_L, (uint32_t)state->i, state->device_offsets + ALPHABET_SIZE, state->device_LF);
+    }
+
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_UNBWT_PHASE_SURVEY : LIBCUBWT_UNBWT_PHASE_ERROR;
+    return status;
+}
+
+static cudaError_t libcubwt_unbwt_state_survey(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_UNBWT_STATE * state)
+{
+    int32_t max_active_segments = std::min((int32_t)state->num_segments, storage->device_multiprocessor_max_threads * storage->device_multiprocessor_count);
+
+    if (32 * storage->device_multiprocessor_max_blocks * storage->device_multiprocessor_count >= max_active_segments)
+    {
+        libcubwt_mark_segments<32><<<(uint32_t)state->num_segments / 32, 32, 0, storage->cuda_stream>>>((uint32_t)((state->n + 1) / state->num_segments), (uint32_t)((state->n + 1) % state->num_segments), state->device_LF, state->device_segments_positions);
+        libcubwt_survey_segments<32><<<(uint32_t)state->num_segments / 32, 32, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_staging_area, state->staging_size);
+    }
+    else if (64 * storage->device_multiprocessor_max_blocks * storage->device_multiprocessor_count >= max_active_segments)
+    {
+        libcubwt_mark_segments<64><<<(uint32_t)state->num_segments / 64, 64, 0, storage->cuda_stream>>>((uint32_t)((state->n + 1) / state->num_segments), (uint32_t)((state->n + 1) % state->num_segments), state->device_LF, state->device_segments_positions);
+        libcubwt_survey_segments<64><<<(uint32_t)state->num_segments / 64, 64, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_staging_area, state->staging_size);
+    }
+    else
+    {
+        libcubwt_mark_segments<128><<<(uint32_t)state->num_segments / 128, 128, 0, storage->cuda_stream>>>((uint32_t)((state->n + 1) / state->num_segments), (uint32_t)((state->n + 1) % state->num_segments), state->device_LF, state->device_segments_positions);
+        libcubwt_survey_segments<128><<<(uint32_t)state->num_segments / 128, 128, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_staging_area, state->staging_size);
+    }
+
+    state->status = cudaSuccess;
+    state->phase = LIBCUBWT_UNBWT_PHASE_RANK;
+    return cudaSuccess;
+}
+
+static cudaError_t libcubwt_unbwt_state_rank(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_UNBWT_STATE * state)
+{
+    cudaError_t status = cudaSuccess;
+    uint2 * host_segments_surveys = (uint2 *)storage->host_pinned_storage;
+    uint64_t * host_batched_memcpy_from = (uint64_t *)(host_segments_surveys + state->num_segments);
+    uint32_t * host_batched_memcpy_to = (uint32_t *)(host_batched_memcpy_from + state->num_segments);
+    uint32_t * host_batched_memcpy_size = (uint32_t *)(host_batched_memcpy_to + state->num_segments);
+
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(host_segments_surveys, state->device_segments_surveys, state->num_segments * 2 * sizeof(uint32_t), cudaMemcpyDeviceToHost, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status);
+
+    if (status == cudaSuccess)
+    {
+        state->overflow = libcubwt_rank_segments(host_segments_surveys, host_batched_memcpy_from, host_batched_memcpy_to, host_batched_memcpy_size, (uint32_t)(state->n + 1), (uint32_t)state->num_segments, state->staging_size);
+
+        status = state->overflow
+            ? libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->device_segments_surveys, host_segments_surveys, state->num_segments * 6 * sizeof(uint32_t), cudaMemcpyHostToDevice, storage->cuda_stream), status)
+            : libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->device_batched_memcpy_from, host_batched_memcpy_from, state->num_segments * 4 * sizeof(uint32_t), cudaMemcpyHostToDevice, storage->cuda_stream), status);
+    }
+
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_UNBWT_PHASE_COPY : LIBCUBWT_UNBWT_PHASE_ERROR;
+    return status;
+}
+
+static cudaError_t libcubwt_unbwt_state_copy(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_UNBWT_STATE * state)
+{
+    cudaError_t status = cudaSuccess;
+
+    OffsetToPointerOperator<uint8_t, uint64_t> memcpy_from_operator { state->device_staging_area };
+    OffsetToPointerOperator<uint8_t, uint32_t> memcpy_to_operator   { state->device_L };
+
+    thrust::transform_iterator<OffsetToPointerOperator<uint8_t, uint64_t>, uint64_t *> memcpy_from_iterator (state->device_batched_memcpy_from, memcpy_from_operator);
+    thrust::transform_iterator<OffsetToPointerOperator<uint8_t, uint32_t>, uint32_t *> memcpy_to_iterator   (state->device_batched_memcpy_to  , memcpy_to_operator  );
+
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceCopy::Batched(
+        state->device_batched_memcpy_temp_storage,
+        state->device_batched_memcpy_temp_storage_size,
+        memcpy_from_iterator,
+        memcpy_to_iterator,
+        state->device_batched_memcpy_size,
+        (uint32_t)state->num_segments,
+        storage->cuda_stream));
+
+    if (status == cudaSuccess && state->overflow)
+    {
+        int32_t max_active_segments = std::min((int32_t)state->num_segments, storage->device_multiprocessor_max_threads * storage->device_multiprocessor_count);
+
+        if (32 * storage->device_multiprocessor_max_blocks * storage->device_multiprocessor_count >= max_active_segments)
+        {
+            libcubwt_decode_segments_fallback<32><<<(uint32_t)state->num_segments / 32, 32, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_L);
+        }
+        else if (64 * storage->device_multiprocessor_max_blocks * storage->device_multiprocessor_count >= max_active_segments)
+        {
+            libcubwt_decode_segments_fallback<64><<<(uint32_t)state->num_segments / 64, 64, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_L);
+        }
+        else
+        {
+            libcubwt_decode_segments_fallback<128><<<(uint32_t)state->num_segments / 128, 128, 0, storage->cuda_stream>>>(state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_L);
+        }
+    }
+
+    if (status == cudaSuccess)
+    {
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->U, state->device_L, (size_t)state->n, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    }
+
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_UNBWT_PHASE_DONE : LIBCUBWT_UNBWT_PHASE_ERROR;
+    return status;
+}
+
 static int64_t libcubwt_unbwt_impl(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i, cudaMemcpyKind input_copy_kind, cudaMemcpyKind output_copy_kind)
 {
     LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storage;
@@ -3656,6 +3903,10 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
         return LIBCUBWT_BAD_PARAMETER;
     }
 
+    std::vector<LIBCUBWT_DEVICE_STORAGE *> storages((size_t)count);
+    std::vector<LIBCUBWT_UNBWT_STATE> states;
+    states.reserve((size_t)count);
+
     for (int64_t chunk = 0; chunk < count; chunk += 1)
     {
         LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storages[chunk];
@@ -3663,20 +3914,74 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
         {
             return LIBCUBWT_BAD_PARAMETER;
         }
+
+        storages[(size_t)chunk] = storage;
+        states.push_back(libcubwt_make_unbwt_state(T[chunk], U[chunk], n[chunk], primary_indexes[chunk]));
+    }
+
+    const LIBCUBWT_UNBWT_PHASE phases[] = {
+        LIBCUBWT_UNBWT_PHASE_BEGIN,
+        LIBCUBWT_UNBWT_PHASE_SURVEY,
+        LIBCUBWT_UNBWT_PHASE_RANK,
+        LIBCUBWT_UNBWT_PHASE_COPY,
+    };
+
+    bool any_active = true;
+    while (any_active)
+    {
+        any_active = false;
+
+        for (LIBCUBWT_UNBWT_PHASE phase : phases)
+        {
+            for (int64_t chunk = 0; chunk < count; chunk += 1)
+            {
+                LIBCUBWT_UNBWT_STATE * state = &states[(size_t)chunk];
+                LIBCUBWT_DEVICE_STORAGE * storage = storages[(size_t)chunk];
+                cudaError_t status = cudaSuccess;
+
+                if (state->phase == phase)
+                {
+                    switch (phase)
+                    {
+                        case LIBCUBWT_UNBWT_PHASE_BEGIN:
+                            status = libcubwt_unbwt_state_begin(storage, state);
+                            break;
+
+                        case LIBCUBWT_UNBWT_PHASE_SURVEY:
+                            status = libcubwt_unbwt_state_survey(storage, state);
+                            break;
+
+                        case LIBCUBWT_UNBWT_PHASE_RANK:
+                            status = libcubwt_unbwt_state_rank(storage, state);
+                            break;
+
+                        case LIBCUBWT_UNBWT_PHASE_COPY:
+                            status = libcubwt_unbwt_state_copy(storage, state);
+                            break;
+
+                        case LIBCUBWT_UNBWT_PHASE_DONE:
+                        case LIBCUBWT_UNBWT_PHASE_ERROR:
+                            break;
+                    }
+                }
+
+                if (status != cudaSuccess)
+                {
+                    return libcubwt_get_error_code(status);
+                }
+
+                any_active = any_active ||
+                    (state->phase != LIBCUBWT_UNBWT_PHASE_DONE &&
+                     state->phase != LIBCUBWT_UNBWT_PHASE_ERROR);
+            }
+        }
     }
 
     for (int64_t chunk = 0; chunk < count; chunk += 1)
     {
-        int64_t status = libcubwt_unbwt_device(
-            device_storages[chunk],
-            T[chunk],
-            U[chunk],
-            n[chunk],
-            NULL,
-            (int32_t)primary_indexes[chunk]);
-        if (status != LIBCUBWT_NO_ERROR)
+        if (states[(size_t)chunk].phase == LIBCUBWT_UNBWT_PHASE_ERROR)
         {
-            return status;
+            return libcubwt_get_error_code(states[(size_t)chunk].status);
         }
     }
 
