@@ -146,6 +146,22 @@ typedef struct LIBCUBWT_DEVICE_STORAGE
     cudaStream_t    cuda_stream;
 } LIBCUBWT_DEVICE_STORAGE;
 
+typedef struct LIBCUBWT_BWT_FORWARD_STATE
+{
+    const uint8_t * input;
+    int64_t         input_n;
+    int64_t         r;
+    int64_t         reduced_n;
+    int64_t         expanded_n;
+    int64_t         num_indexes;
+    int64_t         iteration;
+    int64_t         depth;
+    bool            rank_scatter_ranks_directly;
+    bool            update_finish_required;
+    bool            suffix_sort_done;
+    cudaError_t     status;
+} LIBCUBWT_BWT_FORWARD_STATE;
+
 static int64_t libcubwt_get_error_code(cudaError_t status)
 {
     return
@@ -2083,34 +2099,54 @@ static void libcubwt_merge_suffixes_kernel(
     }
 }
 
+static LIBCUBWT_BWT_FORWARD_STATE libcubwt_make_forward_state(const uint8_t * T, int64_t input_n, int64_t r)
+{
+    LIBCUBWT_BWT_FORWARD_STATE state;
+    state.input                       = T;
+    state.input_n                     = input_n;
+    state.r                           = r;
+    state.reduced_n                   = (input_n / 3) * 2 + 2;
+    state.expanded_n                  = (state.reduced_n / 2) * 3 + 0;
+    state.num_indexes                 = (input_n + r - 1) / r;
+    state.iteration                   = 0;
+    state.depth                       = 4;
+    state.rank_scatter_ranks_directly = false;
+    state.update_finish_required      = false;
+    state.suffix_sort_done            = false;
+    state.status                      = cudaSuccess;
+    return state;
+}
+
 static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t input_n, int64_t r, uint32_t * I, cudaMemcpyKind input_copy_kind)
 {
-    cudaError_t status  = cudaSuccess;
+    LIBCUBWT_BWT_FORWARD_STATE state = libcubwt_make_forward_state(T, input_n, r);
+    cudaError_t status  = state.status;
 
-    int64_t reduced_n   = (input_n   / 3) * 2 + 2;
-    int64_t expanded_n  = (reduced_n / 2) * 3 + 0;
-    int64_t num_indexes = (input_n + r - 1) / r;
+    int64_t reduced_n   = state.reduced_n;
+    int64_t expanded_n  = state.expanded_n;
+    int64_t num_indexes = state.num_indexes;
 
-    if ((status = libcubwt_initialize_device_arrays(storage, T, reduced_n, expanded_n, input_n, input_copy_kind)) == cudaSuccess)
+    if ((status = libcubwt_initialize_device_arrays(storage, state.input, reduced_n, expanded_n, state.input_n, input_copy_kind)) == cudaSuccess)
     {
         status = libcubwt_sort_suffixes_by_prefix(storage, reduced_n);
     }
 
     if (status == cudaSuccess)
     {
-        for (int64_t iteration = 0, depth = 4; true; iteration += 1, depth *= 2)
+        for (; true; state.iteration += 1, state.depth *= 2)
         {
-            if ((status = libcubwt_rank_and_segment_suffixes(storage, reduced_n, iteration)) != cudaSuccess)
+            if ((status = libcubwt_rank_and_segment_suffixes(storage, reduced_n, state.iteration)) != cudaSuccess)
             {
                 break;
             }
 
             if (storage->num_unsorted_segments == 0)
             {
+                state.suffix_sort_done = true;
                 break;
             }
 
-            if ((status = libcubwt_update_suffix_sorting_keys(storage, reduced_n, iteration, depth)) != cudaSuccess)
+            if ((status = libcubwt_update_suffix_sorting_keys(storage, reduced_n, state.iteration, state.depth)) != cudaSuccess)
             {
                 break;
             }
