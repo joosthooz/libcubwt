@@ -2195,182 +2195,196 @@ static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_ST
     return status;
 }
 
-static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t input_n, int64_t r, uint32_t * I, cudaMemcpyKind input_copy_kind)
+static cudaError_t libcubwt_forward_state_finish_merge(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state, uint32_t * I)
 {
-    LIBCUBWT_BWT_FORWARD_STATE state = libcubwt_make_forward_state(T, input_n, r);
-    cudaError_t status  = state.status;
+    cudaError_t status = cudaSuccess;
+    int64_t reduced_n = state->reduced_n;
+    int64_t num_indexes = state->num_indexes;
+    int64_t num_mod0_suffixes  = (state->input_n / 3) * 1 + ((state->input_n % 3) != 0);
+    int64_t num_mod12_suffixes = (state->input_n / 3) * 2 + ((state->input_n % 3) == 2);
 
-    int64_t reduced_n   = state.reduced_n;
-    int64_t num_indexes = state.num_indexes;
-
-    status = libcubwt_forward_state_begin(storage, &state, input_copy_kind);
-
-    if (status == cudaSuccess)
+    if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(storage->device_temp_ISA, storage->device_ISA, reduced_n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, storage->cuda_stream))) == cudaSuccess)
     {
-        while (!state.suffix_sort_done)
+        cub::DoubleBuffer<uint64_t> db_mod12_suffixes(storage->device_keys_temp_keys, storage->device_SA_temp_SA);
+
+        if (status == cudaSuccess)
         {
-            status = libcubwt_forward_state_advance_suffix_sort(storage, &state);
-            if (status != cudaSuccess)
             {
-                break;
-            }
-        }
-    }
+                int64_t n_preparing_blocks = (num_mod12_suffixes + storage->cuda_block_threads * 8 - 1) / (storage->cuda_block_threads * 8);
 
-    if (status == cudaSuccess)
-    {
-        int64_t num_mod0_suffixes  = (input_n / 3) * 1 + ((input_n % 3) != 0);
-        int64_t num_mod12_suffixes = (input_n / 3) * 2 + ((input_n % 3) == 2);
-
-        if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(storage->device_temp_ISA, storage->device_ISA, reduced_n * sizeof(uint32_t), cudaMemcpyDeviceToDevice, storage->cuda_stream))) == cudaSuccess)
-        {
-            cub::DoubleBuffer<uint64_t> db_mod12_suffixes(storage->device_keys_temp_keys, storage->device_SA_temp_SA);
-
-            if (status == cudaSuccess)
-            {
+                if (num_indexes > 1)
                 {
-                    int64_t n_preparing_blocks = (num_mod12_suffixes + storage->cuda_block_threads * 8 - 1) / (storage->cuda_block_threads * 8);
+                    uint32_t rm = (uint32_t)(state->r - 1), rs = 0; while (rm >= ((uint32_t)1 << rs)) { rs += 1; }
 
-                    if (num_indexes > 1)
-                    {
-                        uint32_t rm = (uint32_t)(r - 1), rs = 0; while (rm >= ((uint32_t)1 << rs)) { rs += 1; }
-
-                        libcubwt_prepare_mod12_suffixes_kernel<true><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            storage->device_T, storage->device_ISA,
-                            db_mod12_suffixes.Current(),
-                            rm, rs);
-                    }
-                    else
-                    {
-                        libcubwt_prepare_mod12_suffixes_kernel<false><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            storage->device_T, storage->device_ISA,
-                            db_mod12_suffixes.Current(),
-                            0, 0);
-                    }
-                }
-
-                {
-                    cub::DoubleBuffer<uint32_t> db_index(storage->device_ISA, storage->device_offsets);
-                    status = libcubwt_scatter_values_uint64(storage, db_index, db_mod12_suffixes, num_mod12_suffixes, reduced_n, reduced_n - num_mod12_suffixes);
-                }
-            }
-
-            cub::DoubleBuffer<uint32_t> db_mod0h_suffixes(storage->device_ISA, storage->device_offsets);
-            cub::DoubleBuffer<uint64_t> db_mod0l_suffixes = db_mod12_suffixes.Current() == storage->device_keys_temp_keys
-                ? cub::DoubleBuffer<uint64_t>((uint64_t *)storage->device_SA, (uint64_t *)storage->device_temp_SA)
-                : cub::DoubleBuffer<uint64_t>((uint64_t *)storage->device_keys, (uint64_t *)storage->device_temp_keys);
-
-            if (status == cudaSuccess)
-            {
-                {
-                    int64_t n_preparing_blocks = (num_mod0_suffixes + storage->cuda_block_threads * 2 - 1) / (storage->cuda_block_threads * 2);
-
-                    if (num_indexes > 1)
-                    {
-                        uint32_t rm = (uint32_t)(r - 1), rs = 0; while (rm >= ((uint32_t)1 << rs)) { rs += 1; }
-
-                        libcubwt_prepare_mod0_suffixes_kernel<true><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            storage->device_T, storage->device_temp_ISA,
-                            db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(),
-                            rm, rs);
-                    }
-                    else
-                    {
-                        libcubwt_prepare_mod0_suffixes_kernel<false><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            storage->device_T, storage->device_temp_ISA,
-                            db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(),
-                            0, 0);
-                    }
-                }
-
-                if (reduced_n <= (1 << 24))
-                {
-                    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(
-                        storage->device_rsort_temp_storage, storage->device_rsort_temp_storage_size,
-                        db_mod0l_suffixes, db_mod0h_suffixes,
-                        (uint32_t)num_mod0_suffixes,
-                        0, 24,
-                        storage->cuda_stream));
-
-                    if (status == cudaSuccess)
-                    {
-                        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(
-                            storage->device_rsort_temp_storage, storage->device_rsort_temp_storage_size,
-                            db_mod0l_suffixes, db_mod0h_suffixes,
-                            (uint32_t)num_mod0_suffixes,
-                            32, 40,
-                            storage->cuda_stream));
-                    }
+                    libcubwt_prepare_mod12_suffixes_kernel<true><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        storage->device_T, storage->device_ISA,
+                        db_mod12_suffixes.Current(),
+                        rm, rs);
                 }
                 else
                 {
+                    libcubwt_prepare_mod12_suffixes_kernel<false><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        storage->device_T, storage->device_ISA,
+                        db_mod12_suffixes.Current(),
+                        0, 0);
+                }
+            }
+
+            {
+                cub::DoubleBuffer<uint32_t> db_index(storage->device_ISA, storage->device_offsets);
+                status = libcubwt_scatter_values_uint64(storage, db_index, db_mod12_suffixes, num_mod12_suffixes, reduced_n, reduced_n - num_mod12_suffixes);
+            }
+        }
+
+        cub::DoubleBuffer<uint32_t> db_mod0h_suffixes(storage->device_ISA, storage->device_offsets);
+        cub::DoubleBuffer<uint64_t> db_mod0l_suffixes = db_mod12_suffixes.Current() == storage->device_keys_temp_keys
+            ? cub::DoubleBuffer<uint64_t>((uint64_t *)storage->device_SA, (uint64_t *)storage->device_temp_SA)
+            : cub::DoubleBuffer<uint64_t>((uint64_t *)storage->device_keys, (uint64_t *)storage->device_temp_keys);
+
+        if (status == cudaSuccess)
+        {
+            {
+                int64_t n_preparing_blocks = (num_mod0_suffixes + storage->cuda_block_threads * 2 - 1) / (storage->cuda_block_threads * 2);
+
+                if (num_indexes > 1)
+                {
+                    uint32_t rm = (uint32_t)(state->r - 1), rs = 0; while (rm >= ((uint32_t)1 << rs)) { rs += 1; }
+
+                    libcubwt_prepare_mod0_suffixes_kernel<true><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        storage->device_T, storage->device_temp_ISA,
+                        db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(),
+                        rm, rs);
+                }
+                else
+                {
+                    libcubwt_prepare_mod0_suffixes_kernel<false><<<(uint32_t)n_preparing_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        storage->device_T, storage->device_temp_ISA,
+                        db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(),
+                        0, 0);
+                }
+            }
+
+            if (reduced_n <= (1 << 24))
+            {
+                status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(
+                    storage->device_rsort_temp_storage, storage->device_rsort_temp_storage_size,
+                    db_mod0l_suffixes, db_mod0h_suffixes,
+                    (uint32_t)num_mod0_suffixes,
+                    0, 24,
+                    storage->cuda_stream));
+
+                if (status == cudaSuccess)
+                {
                     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(
                         storage->device_rsort_temp_storage, storage->device_rsort_temp_storage_size,
                         db_mod0l_suffixes, db_mod0h_suffixes,
                         (uint32_t)num_mod0_suffixes,
-                        0, 40,
+                        32, 40,
                         storage->cuda_stream));
                 }
             }
-
-            if (status == cudaSuccess)
+            else
             {
-                int64_t n_merging_blocks = (input_n + storage->cuda_block_threads * 5 - 1) / (storage->cuda_block_threads * 5);
+                status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(
+                    storage->device_rsort_temp_storage, storage->device_rsort_temp_storage_size,
+                    db_mod0l_suffixes, db_mod0h_suffixes,
+                    (uint32_t)num_mod0_suffixes,
+                    0, 40,
+                    storage->cuda_stream));
+            }
+        }
 
-                {
-                    libcubwt_set_sentinel_suffixes_kernel<<<6, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                        db_mod0l_suffixes.Current() + num_mod0_suffixes,
-                        db_mod0h_suffixes.Current() + num_mod0_suffixes,
-                        db_mod12_suffixes.Current() + num_mod12_suffixes);
-                }
+        if (status == cudaSuccess)
+        {
+            int64_t n_merging_blocks = (state->input_n + storage->cuda_block_threads * 5 - 1) / (storage->cuda_block_threads * 5);
 
-                {
-                    int64_t n_merge_initialization_blocks = 1 + (n_merging_blocks / storage->cuda_block_threads);
-
-                    libcubwt_suffixes_merge_initialization_kernel<<<(uint32_t)n_merge_initialization_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                        db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), (uint32_t)(num_mod0_suffixes + 6 * storage->cuda_block_threads),
-                        db_mod12_suffixes.Current(), (uint32_t)(num_mod12_suffixes + 6 * storage->cuda_block_threads),
-                        (uint32_t *)storage->device_descriptors_large, (uint32_t)n_merging_blocks);
-                }
-
-                {
-                    if (num_indexes > 1)
-                    {
-                        libcubwt_merge_suffixes_kernel<true><<<(uint32_t)n_merging_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), db_mod12_suffixes.Current(),
-                            (uint32_t *)storage->device_descriptors_large,
-                            (uint32_t *)storage->device_descriptors_small - 1,
-                            storage->device_T);
-                    }
-                    else
-                    {
-                        libcubwt_merge_suffixes_kernel<false><<<(uint32_t)n_merging_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
-                            db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), db_mod12_suffixes.Current(),
-                            (uint32_t *)storage->device_descriptors_large,
-                            (uint32_t *)storage->device_descriptors_small - 1,
-                            storage->device_T);
-                    }
-                }
+            {
+                libcubwt_set_sentinel_suffixes_kernel<<<6, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                    db_mod0l_suffixes.Current() + num_mod0_suffixes,
+                    db_mod0h_suffixes.Current() + num_mod0_suffixes,
+                    db_mod12_suffixes.Current() + num_mod12_suffixes);
             }
 
-            if (status == cudaSuccess)
             {
-                state.phase = LIBCUBWT_BWT_FORWARD_PHASE_DONE;
-                uint32_t * buffer = ((sizeof(uint32_t) * num_indexes) <= storage->host_pinned_storage_size) ? (uint32_t *)storage->host_pinned_storage : I;
+                int64_t n_merge_initialization_blocks = 1 + (n_merging_blocks / storage->cuda_block_threads);
 
-                status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(buffer, storage->device_descriptors_small, sizeof(uint32_t) * num_indexes, cudaMemcpyDeviceToHost, storage->cuda_stream), status);
+                libcubwt_suffixes_merge_initialization_kernel<<<(uint32_t)n_merge_initialization_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                    db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), (uint32_t)(num_mod0_suffixes + 6 * storage->cuda_block_threads),
+                    db_mod12_suffixes.Current(), (uint32_t)(num_mod12_suffixes + 6 * storage->cuda_block_threads),
+                    (uint32_t *)storage->device_descriptors_large, (uint32_t)n_merging_blocks);
+            }
 
-                if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status)) == cudaSuccess)
+            {
+                if (num_indexes > 1)
                 {
-                    if (I != buffer) { memcpy(I, buffer, sizeof(uint32_t) * num_indexes); }
-
-                    for (int64_t index = 0; index < num_indexes; index += 1) { I[index] += 1; }
+                    libcubwt_merge_suffixes_kernel<true><<<(uint32_t)n_merging_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), db_mod12_suffixes.Current(),
+                        (uint32_t *)storage->device_descriptors_large,
+                        (uint32_t *)storage->device_descriptors_small - 1,
+                        storage->device_T);
                 }
+                else
+                {
+                    libcubwt_merge_suffixes_kernel<false><<<(uint32_t)n_merging_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(
+                        db_mod0l_suffixes.Current(), db_mod0h_suffixes.Current(), db_mod12_suffixes.Current(),
+                        (uint32_t *)storage->device_descriptors_large,
+                        (uint32_t *)storage->device_descriptors_small - 1,
+                        storage->device_T);
+                }
+            }
+        }
+
+        if (status == cudaSuccess)
+        {
+            uint32_t * buffer = ((sizeof(uint32_t) * num_indexes) <= storage->host_pinned_storage_size) ? (uint32_t *)storage->host_pinned_storage : I;
+
+            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(buffer, storage->device_descriptors_small, sizeof(uint32_t) * num_indexes, cudaMemcpyDeviceToHost, storage->cuda_stream), status);
+
+            if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status)) == cudaSuccess)
+            {
+                if (I != buffer) { memcpy(I, buffer, sizeof(uint32_t) * num_indexes); }
+
+                for (int64_t index = 0; index < num_indexes; index += 1) { I[index] += 1; }
             }
         }
     }
 
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_DONE : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     return status;
+}
+
+static cudaError_t libcubwt_forward_state_run_synchronous(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state, uint32_t * I, cudaMemcpyKind input_copy_kind)
+{
+    while (state->phase != LIBCUBWT_BWT_FORWARD_PHASE_DONE && state->phase != LIBCUBWT_BWT_FORWARD_PHASE_ERROR)
+    {
+        switch (state->phase)
+        {
+            case LIBCUBWT_BWT_FORWARD_PHASE_BEGIN:
+                libcubwt_forward_state_begin(storage, state, input_copy_kind);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT:
+                libcubwt_forward_state_advance_suffix_sort(storage, state);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_MERGE:
+                libcubwt_forward_state_finish_merge(storage, state, I);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_DONE:
+            case LIBCUBWT_BWT_FORWARD_PHASE_ERROR:
+                break;
+        }
+    }
+
+    return state->status;
+}
+
+static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t input_n, int64_t r, uint32_t * I, cudaMemcpyKind input_copy_kind)
+{
+    LIBCUBWT_BWT_FORWARD_STATE state = libcubwt_make_forward_state(T, input_n, r);
+    return libcubwt_forward_state_run_synchronous(storage, &state, I, input_copy_kind);
 }
 
 static cudaError_t libcubwt_copy_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, uint8_t * L, int64_t input_n, int64_t index)
