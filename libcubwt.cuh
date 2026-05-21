@@ -77,6 +77,16 @@ extern "C" {
     int64_t libcubwt_bwt(void * device_storage, const uint8_t * T, uint8_t * L, int64_t n);
 
     /**
+    * Constructs the Burrows-Wheeler Transform (BWT) of a device-resident string.
+    * @param device_storage The previously allocated storage on the CUDA device.
+    * @param T [0..n-1] The input string in device memory.
+    * @param L [0..n-1] The output string in device memory (can be T).
+    * @param n The length of the input string.
+    * @return The primary index if no error occurred, libcubwt error code otherwise.
+    */
+    int64_t libcubwt_bwt_device(void * device_storage, const uint8_t * T, uint8_t * L, int64_t n);
+
+    /**
     * Constructs the Burrows-Wheeler Transform (BWT) of a given string with auxiliary indexes.
     * @param device_storage The previously allocated storage on the CUDA device.
     * @param T [0..n-1] The input string.
@@ -99,6 +109,18 @@ extern "C" {
     * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
     */
     int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i);
+
+    /**
+    * Reconstructs the original string from a device-resident BWT buffer.
+    * @param device_storage The previously allocated storage on the CUDA device.
+    * @param T [0..n-1] The input transformed string in device memory.
+    * @param U [0..n-1] The output string in device memory (can be T).
+    * @param n The length of the given string.
+    * @param freq [0..255] The input symbol frequency table (can be NULL).
+    * @param i The primary index.
+    * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
+    */
+    int64_t libcubwt_unbwt_device(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i);
 
 #ifdef __cplusplus
 }

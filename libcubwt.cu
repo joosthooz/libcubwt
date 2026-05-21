@@ -580,11 +580,12 @@ static cudaError_t libcubwt_scatter_values_uint64(LIBCUBWT_DEVICE_STORAGE * stor
     return status;
 }
 
-template <bool extra_sentinel_bits>
 __global__ __launch_bounds__(CUDA_BLOCK_THREADS, CUDA_SM_THREADS / CUDA_BLOCK_THREADS)
-static void libcubwt_initialize_device_arrays_kernel(const uint8_t * RESTRICT device_T, uint32_t * RESTRICT device_SA, uint64_t * RESTRICT device_keys)
+static void libcubwt_initialize_device_arrays_kernel(const uint8_t * RESTRICT device_T, uint32_t * RESTRICT device_SA, uint64_t * RESTRICT device_keys, int64_t input_n, int64_t expanded_n)
 {
     __shared__ __align__(32) uint4 prefixes[4 * CUDA_BLOCK_THREADS];
+    const uint8_t * RESTRICT device_T_base = device_T;
+    bool extra_sentinel_bits = (expanded_n - input_n >= 2) || (__ldg(device_T_base + input_n - 1) == 0);
 
     {
         device_T += blockIdx.x * CUDA_BLOCK_THREADS * 12 + threadIdx.x * 16;
@@ -658,8 +659,38 @@ static void libcubwt_initialize_device_arrays_kernel(const uint8_t * RESTRICT de
 }
 
 __global__ __launch_bounds__(CUDA_BLOCK_THREADS, 1)
-static void libcubwt_set_sentinel_values_kernel(uint8_t * RESTRICT device_T_end, uint64_t * RESTRICT device_keys_end, uint64_t k0, uint64_t k1, uint64_t k2, uint64_t k3, uint64_t k4, uint64_t k5, uint64_t k6, uint64_t k7)
+static void libcubwt_set_sentinel_values_kernel(const uint8_t * RESTRICT device_T, uint8_t * RESTRICT device_T_end, uint64_t * RESTRICT device_keys_end, int64_t input_n, int64_t expanded_n)
 {
+    bool extra_sentinel_bits = (expanded_n - input_n >= 2) || (__ldg(device_T + input_n - 1) == 0);
+    int64_t tail_base = expanded_n - 11;
+    auto input_byte = [&](int64_t offset) -> uint64_t {
+        return offset >= input_n ? (uint64_t)0 : (uint64_t)__ldg(device_T + offset);
+    };
+
+    uint64_t c0 = input_byte(tail_base + 0);
+    uint64_t c1 = input_byte(tail_base + 1);
+    uint64_t c2 = input_byte(tail_base + 2);
+    uint64_t c3 = input_byte(tail_base + 3);
+    uint64_t c4 = input_byte(tail_base + 4);
+    uint64_t c5 = input_byte(tail_base + 5);
+    uint64_t c6 = input_byte(tail_base + 6);
+    uint64_t c7 = input_byte(tail_base + 7);
+    uint64_t c8 = input_byte(tail_base + 8);
+    uint64_t c9 = input_byte(tail_base + 9);
+    uint64_t ca = input_byte(tail_base + 10);
+
+    uint64_t k0 = (c0 << 56) | (c1 << 48) | (c2 << 40) | (c3 << 32) | (c4 << 24) | (c5 << 16) | (c6 << 8) | (c7 << 0) | (extra_sentinel_bits ? 7 : 1);
+    uint64_t k1 = (c1 << 56) | (c2 << 48) | (c3 << 40) | (c4 << 32) | (c5 << 24) | (c6 << 16) | (c7 << 8) | (c8 << 0) | (extra_sentinel_bits ? 7 : 1);
+
+    uint64_t k2 = (c3 << 56) | (c4 << 48) | (c5 << 40) | (c6 << 32) | (c7 << 24) | (c8 << 16) | (c9 << 8) | (ca << 0) | (extra_sentinel_bits ? 7 : 0);
+    uint64_t k3 = (c4 << 56) | (c5 << 48) | (c6 << 40) | (c7 << 32) | (c8 << 24) | (c9 << 16) | (ca << 8) | (extra_sentinel_bits ? 6 : 0);
+
+    uint64_t k4 = (c6 << 56) | (c7 << 48) | (c8 << 40) | (c9 << 32) | (ca << 24) | (extra_sentinel_bits ? 4 : 0);
+    uint64_t k5 = (c7 << 56) | (c8 << 48) | (c9 << 40) | (ca << 32) | (extra_sentinel_bits ? 3 : 0);
+
+    uint64_t k6 = (c9 << 56) | (ca << 48) | (extra_sentinel_bits ? 1 : 0);
+    uint64_t k7 = (ca << 56);
+
     device_T_end[0] = 0;
     device_T_end[1] = 0;
     device_T_end[2] = 0;
@@ -674,50 +705,18 @@ static void libcubwt_set_sentinel_values_kernel(uint8_t * RESTRICT device_T_end,
     device_keys_end[-1] = k7;
 }
 
-static cudaError_t libcubwt_initialize_device_arrays(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t reduced_n, int64_t expanded_n, int64_t input_n)
+static cudaError_t libcubwt_initialize_device_arrays(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t reduced_n, int64_t expanded_n, int64_t input_n, cudaMemcpyKind input_copy_kind)
 {
     cudaError_t status = cudaSuccess;
 
-    if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(storage->device_T, T, (size_t)input_n, cudaMemcpyHostToDevice, storage->cuda_stream))) == cudaSuccess)
+    if ((status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(storage->device_T, T, (size_t)input_n, input_copy_kind, storage->cuda_stream))) == cudaSuccess)
     {
         int64_t n_initialize_blocks = 1 + (expanded_n / (storage->cuda_block_threads * 12));
 
-        bool extra_sentinel_bits = (expanded_n - input_n >= 2) || (T[input_n - 1] == 0);
-        if (extra_sentinel_bits)
-        {
-            libcubwt_initialize_device_arrays_kernel<true><<<(uint32_t)n_initialize_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(storage->device_T, storage->device_SA, storage->device_keys_temp_keys);
-        }
-        else
-        {
-            libcubwt_initialize_device_arrays_kernel<false><<<(uint32_t)n_initialize_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(storage->device_T, storage->device_SA, storage->device_keys_temp_keys);
-        }
+        libcubwt_initialize_device_arrays_kernel<<<(uint32_t)n_initialize_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(storage->device_T, storage->device_SA, storage->device_keys_temp_keys, input_n, expanded_n);
 
         {
-            uint64_t c0 = (expanded_n - 11 < input_n) ? T[expanded_n - 11] : (uint64_t)0;
-            uint64_t c1 = (expanded_n - 10 < input_n) ? T[expanded_n - 10] : (uint64_t)0;
-            uint64_t c2 = (expanded_n -  9 < input_n) ? T[expanded_n -  9] : (uint64_t)0;
-            uint64_t c3 = (expanded_n -  8 < input_n) ? T[expanded_n -  8] : (uint64_t)0;
-            uint64_t c4 = (expanded_n -  7 < input_n) ? T[expanded_n -  7] : (uint64_t)0;
-            uint64_t c5 = (expanded_n -  6 < input_n) ? T[expanded_n -  6] : (uint64_t)0;
-            uint64_t c6 = (expanded_n -  5 < input_n) ? T[expanded_n -  5] : (uint64_t)0;
-            uint64_t c7 = (expanded_n -  4 < input_n) ? T[expanded_n -  4] : (uint64_t)0;
-            uint64_t c8 = (expanded_n -  3 < input_n) ? T[expanded_n -  3] : (uint64_t)0;
-            uint64_t c9 = (expanded_n -  2 < input_n) ? T[expanded_n -  2] : (uint64_t)0;
-            uint64_t ca = (expanded_n -  1 < input_n) ? T[expanded_n -  1] : (uint64_t)0;
-
-            uint64_t k0 = (c0 << 56) | (c1 << 48) | (c2 << 40) | (c3 << 32) | (c4 << 24) | (c5 << 16) | (c6 << 8) | (c7 << 0) | (extra_sentinel_bits ? 7 : 1);
-            uint64_t k1 = (c1 << 56) | (c2 << 48) | (c3 << 40) | (c4 << 32) | (c5 << 24) | (c6 << 16) | (c7 << 8) | (c8 << 0) | (extra_sentinel_bits ? 7 : 1);
-
-            uint64_t k2 = (c3 << 56) | (c4 << 48) | (c5 << 40) | (c6 << 32) | (c7 << 24) | (c8 << 16) | (c9 << 8) | (ca << 0) | (extra_sentinel_bits ? 7 : 0);
-            uint64_t k3 = (c4 << 56) | (c5 << 48) | (c6 << 40) | (c7 << 32) | (c8 << 24) | (c9 << 16) | (ca << 8) | (extra_sentinel_bits ? 6 : 0);
-            
-            uint64_t k4 = (c6 << 56) | (c7 << 48) | (c8 << 40) | (c9 << 32) | (ca << 24) | (extra_sentinel_bits ? 4 : 0);
-            uint64_t k5 = (c7 << 56) | (c8 << 48) | (c9 << 40) | (ca << 32) | (extra_sentinel_bits ? 3 : 0);
-
-            uint64_t k6 = (c9 << 56) | (ca << 48) | (extra_sentinel_bits ? 1 : 0);
-            uint64_t k7 = (ca << 56);
-
-            libcubwt_set_sentinel_values_kernel<<<1, 1, 0, storage->cuda_stream>>>(storage->device_T + input_n, storage->device_keys_temp_keys + reduced_n, k0, k1, k2, k3, k4, k5, k6, k7);
+            libcubwt_set_sentinel_values_kernel<<<1, 1, 0, storage->cuda_stream>>>(storage->device_T, storage->device_T + input_n, storage->device_keys_temp_keys + reduced_n, input_n, expanded_n);
         }
 
         storage->num_unsorted_segments      = (uint32_t)1;
@@ -2045,7 +2044,7 @@ static void libcubwt_merge_suffixes_kernel(
     }
 }
 
-static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t input_n, int64_t r, uint32_t * I)
+static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, int64_t input_n, int64_t r, uint32_t * I, cudaMemcpyKind input_copy_kind)
 {
     cudaError_t status  = cudaSuccess;
 
@@ -2053,7 +2052,7 @@ static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_ST
     int64_t expanded_n  = (reduced_n / 2) * 3 + 0;
     int64_t num_indexes = (input_n + r - 1) / r;
 
-    if ((status = libcubwt_initialize_device_arrays(storage, T, reduced_n, expanded_n, input_n)) == cudaSuccess)
+    if ((status = libcubwt_initialize_device_arrays(storage, T, reduced_n, expanded_n, input_n, input_copy_kind)) == cudaSuccess)
     {
         status = libcubwt_sort_suffixes_by_prefix(storage, reduced_n);
     }
@@ -2249,6 +2248,17 @@ static cudaError_t libcubwt_copy_burrows_wheeler_transform(LIBCUBWT_DEVICE_STORA
     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + index, storage->device_T + index, (size_t)(input_n - index), cudaMemcpyDeviceToHost, storage->cuda_stream), status);
 
     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status);
+
+    return status;
+}
+
+static cudaError_t libcubwt_copy_burrows_wheeler_transform_device(LIBCUBWT_DEVICE_STORAGE * storage, const uint8_t * T, uint8_t * L, int64_t input_n, int64_t index)
+{
+    cudaError_t status = cudaSuccess;
+
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L, T + input_n - 1, 1, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + 1, storage->device_T, (size_t)index, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + 1 + index, storage->device_T + index + 1, (size_t)(input_n - index - 1), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
 
     return status;
 }
@@ -2449,8 +2459,29 @@ int64_t libcubwt_bwt(void * device_storage, const uint8_t * T, uint8_t * L, int6
     }
 
     cudaError_t status; uint32_t index;
-    if ((status = libcubwt_compute_burrows_wheeler_transform(storage, T, n, n, &index)) == cudaSuccess &&
+    if ((status = libcubwt_compute_burrows_wheeler_transform(storage, T, n, n, &index, cudaMemcpyHostToDevice)) == cudaSuccess &&
         (status = libcubwt_copy_burrows_wheeler_transform(storage, T, L, n, index)) == cudaSuccess)
+    {
+        return index;
+    }
+
+    return libcubwt_get_error_code(status);
+}
+
+int64_t libcubwt_bwt_device(void * device_storage, const uint8_t * T, uint8_t * L, int64_t n)
+{
+    LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storage;
+
+    if ((storage == NULL) || (T == NULL) || (L == NULL) || (n < 16) || (n > storage->max_length))
+    {
+        return LIBCUBWT_BAD_PARAMETER;
+    }
+
+    uint32_t index = 0;
+
+    cudaError_t status;
+    if ((status = libcubwt_compute_burrows_wheeler_transform(storage, T, n, n, &index, cudaMemcpyDeviceToDevice)) == cudaSuccess &&
+        (status = libcubwt_copy_burrows_wheeler_transform_device(storage, T, L, n, index)) == cudaSuccess)
     {
         return index;
     }
@@ -2468,7 +2499,7 @@ int64_t libcubwt_bwt_aux(void * device_storage, const uint8_t * T, uint8_t * L, 
     }
 
     cudaError_t status;
-    if ((status = libcubwt_compute_burrows_wheeler_transform(storage, T, n, r, I)) == cudaSuccess &&
+    if ((status = libcubwt_compute_burrows_wheeler_transform(storage, T, n, r, I, cudaMemcpyHostToDevice)) == cudaSuccess &&
         (status = libcubwt_copy_burrows_wheeler_transform(storage, T, L, n, I[0])) == cudaSuccess)
     {
         return LIBCUBWT_NO_ERROR;
@@ -2995,7 +3026,7 @@ static bool libcubwt_rank_segments(
     return max_count > staging_size;
 }
 
-int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i)
+static int64_t libcubwt_unbwt_impl(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i, cudaMemcpyKind input_copy_kind, cudaMemcpyKind output_copy_kind)
 {
     LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storage;
 
@@ -3057,8 +3088,8 @@ int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, in
     }
 
     {
-        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(device_L        , T    , (size_t)(i    ), cudaMemcpyHostToDevice, storage->cuda_stream), status);
-        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(device_L + i + 1, T + i, (size_t)(n - i), cudaMemcpyHostToDevice, storage->cuda_stream), status);
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(device_L        , T    , (size_t)(i    ), input_copy_kind, storage->cuda_stream), status);
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(device_L + i + 1, T + i, (size_t)(n - i), input_copy_kind, storage->cuda_stream), status);
 
         status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(device_L + i + 0, 0  , 1                          , storage->cuda_stream), status);
         status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(device_L + n + 1, 255, (size_t)(aligned_n - n - 1), storage->cuda_stream), status);
@@ -3166,7 +3197,7 @@ int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, in
 
                 if (status == cudaSuccess)
                 {
-                    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(U, device_L, (size_t)n, cudaMemcpyDeviceToHost, storage->cuda_stream), status);
+                    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(U, device_L, (size_t)n, output_copy_kind, storage->cuda_stream), status);
                     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status);
                 }
             }
@@ -3174,4 +3205,14 @@ int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, in
     }
 
     return status != cudaSuccess ? libcubwt_get_error_code(status) : LIBCUBWT_NO_ERROR;
+}
+
+int64_t libcubwt_unbwt(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i)
+{
+    return libcubwt_unbwt_impl(device_storage, T, U, n, freq, i, cudaMemcpyHostToDevice, cudaMemcpyDeviceToHost);
+}
+
+int64_t libcubwt_unbwt_device(void * device_storage, const uint8_t * T, uint8_t * U, int64_t n, const int32_t * freq, int32_t i)
+{
+    return libcubwt_unbwt_impl(device_storage, T, U, n, freq, i, cudaMemcpyDeviceToDevice, cudaMemcpyDeviceToDevice);
 }
