@@ -2465,8 +2465,8 @@ static cudaError_t libcubwt_copy_burrows_wheeler_transform_device(LIBCUBWT_DEVIC
     cudaError_t status = cudaSuccess;
 
     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L, T + input_n - 1, 1, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
-    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + 1, storage->device_T, (size_t)index, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
-    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + 1 + index, storage->device_T + index + 1, (size_t)(input_n - index - 1), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + 1, storage->device_T, (size_t)(index - 1), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(L + index, storage->device_T + index, (size_t)(input_n - index), cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
 
     return status;
 }
