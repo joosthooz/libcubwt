@@ -2263,6 +2263,85 @@ static cudaError_t libcubwt_copy_burrows_wheeler_transform_device(LIBCUBWT_DEVIC
     return status;
 }
 
+static int64_t libcubwt_compute_device_storage_size(int64_t max_length, size_t * size_bytes)
+{
+    int64_t max_reduced_length  = ((max_length         / 3) * 2 + 2 + 1023) & (-1024);
+    int64_t max_expanded_length = ((max_reduced_length / 2) * 3 + 0 + 1023) & (-1024);
+
+    if ((size_bytes == NULL) || (max_expanded_length >= INT32_MAX))
+    {
+        return LIBCUBWT_BAD_PARAMETER;
+    }
+
+    *size_bytes = 0;
+
+    int32_t cuda_device_ordinal;
+    int32_t cuda_device_L2_cache_size;
+    int32_t cuda_device_capability;
+    int32_t cuda_block_threads = 512;
+    cudaError_t status = cudaSuccess;
+
+    libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaGetDevice(&cuda_device_ordinal), status);
+    libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaDeviceGetAttribute(&cuda_device_L2_cache_size, cudaDevAttrL2CacheSize, cuda_device_ordinal), status);
+    libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::PtxVersion(cuda_device_capability, cuda_device_ordinal), status);
+
+    if (status == cudaSuccess)
+    {
+        cuda_block_threads = (cuda_device_capability == 860 || cuda_device_capability == 870 || cuda_device_capability == 880 || cuda_device_capability == 890 || cuda_device_capability == 1010 || cuda_device_capability == 1100 || cuda_device_capability == 1200 || cuda_device_capability == 1210) ? 768u : 512u;
+    }
+
+    if (status == cudaSuccess)
+    {
+        int64_t num_descriptors = ((max_reduced_length / (cuda_block_threads * 4)) + 1024) & (-1024);
+
+        cub::DoubleBuffer<uint32_t> uint32_db;
+        cub::DoubleBuffer<uint64_t> uint64_db;
+
+        size_t temp_radix_segmented_sort_k32v32 = 0;
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceSegmentedSort::SortPairs(NULL, temp_radix_segmented_sort_k32v32, uint32_db, uint32_db, (int)max_reduced_length, (int)max_reduced_length / 2, uint32_db.Current(), uint32_db.Current()), status);
+
+        size_t temp_radix_sort_k32v32 = 0;
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(NULL, temp_radix_sort_k32v32, uint32_db, uint32_db, (uint32_t)max_reduced_length), status);
+
+        size_t temp_radix_sort_k64v32 = 0;
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(NULL, temp_radix_sort_k64v32, uint64_db, uint32_db, (uint32_t)max_reduced_length), status);
+
+        size_t temp_radix_sort_k32v64 = 0;
+        status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceRadixSort::SortPairs(NULL, temp_radix_sort_k32v64, uint32_db, uint64_db, (uint32_t)max_reduced_length), status);
+
+        if (status == cudaSuccess)
+        {
+            size_t device_ssort_temp_storage_size = std::max(temp_radix_segmented_sort_k32v32, (max_reduced_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint32_t));
+            size_t device_rsort_temp_storage_size = std::max(std::max(temp_radix_sort_k32v32, temp_radix_sort_k64v32), temp_radix_sort_k32v64);
+
+            device_ssort_temp_storage_size = (device_ssort_temp_storage_size + (size_t)1023) & (size_t)(-1024);
+            device_rsort_temp_storage_size = (device_rsort_temp_storage_size + (size_t)1023) & (size_t)(-1024);
+
+            size_t total = 0;
+            total += device_ssort_temp_storage_size;
+            total += device_rsort_temp_storage_size;
+            total += (max_expanded_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint8_t);
+            total += (max_reduced_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint8_t);
+            total += (max_reduced_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint64_t);
+            total += (max_reduced_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint64_t);
+            total += (max_reduced_length + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint64_t);
+            total += (num_descriptors + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint4);
+            total += (num_descriptors + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint4);
+            total += (num_descriptors + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint2);
+
+            *size_bytes = total;
+            return LIBCUBWT_NO_ERROR;
+        }
+    }
+
+    return libcubwt_get_error_code(status);
+}
+
+int64_t libcubwt_device_storage_size(int64_t max_length, size_t * size_bytes)
+{
+    return libcubwt_compute_device_storage_size(max_length, size_bytes);
+}
+
 int64_t libcubwt_allocate_device_storage(void ** device_storage, int64_t max_length)
 {
     int64_t max_reduced_length  = ((max_length         / 3) * 2 + 2 + 1023) & (-1024);

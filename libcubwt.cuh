@@ -60,6 +60,15 @@ extern "C" {
     int64_t libcubwt_allocate_device_storage(void ** device_storage, int64_t max_length);
 
     /**
+    * Computes the number of device bytes libcubwt_allocate_device_storage would allocate
+    * for a given max_length, without allocating the storage.
+    * @param max_length The maximum string length that storage should support.
+    * @param size_bytes Output scratch size in bytes.
+    * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
+    */
+    int64_t libcubwt_device_storage_size(int64_t max_length, size_t * size_bytes);
+
+    /**
     * Destroys the previously allocated storage on the CUDA device.
     * @param device_storage The previously allocated storage on the CUDA device.
     * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
