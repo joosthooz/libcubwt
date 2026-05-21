@@ -40,6 +40,7 @@ Please see the file LICENSE for full copyright and license details.
 #include <rmm/mr/device/per_device_resource.hpp>
 
 #include <utility>
+#include <vector>
 
 #include <thrust/iterator/transform_iterator.h>
 
@@ -149,7 +150,11 @@ typedef struct LIBCUBWT_DEVICE_STORAGE
 typedef enum LIBCUBWT_BWT_FORWARD_PHASE
 {
     LIBCUBWT_BWT_FORWARD_PHASE_BEGIN,
-    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_ENQUEUE,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT,
     LIBCUBWT_BWT_FORWARD_PHASE_MERGE,
     LIBCUBWT_BWT_FORWARD_PHASE_DONE,
     LIBCUBWT_BWT_FORWARD_PHASE_ERROR
@@ -2144,47 +2149,32 @@ static cudaError_t libcubwt_forward_state_begin(LIBCUBWT_DEVICE_STORAGE * storag
     }
 
     state->status = status;
-    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_ENQUEUE : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     return status;
 }
 
-static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+static cudaError_t libcubwt_forward_state_enqueue_rank_segment(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
 {
     cudaError_t status = libcubwt_rank_and_segment_suffixes_enqueue(storage, state->reduced_n, state->iteration, &state->rank_scatter_ranks_directly);
-    if (status == cudaSuccess)
-    {
-        status = libcubwt_rank_and_segment_suffixes_finish(storage, state->reduced_n, state->iteration, state->rank_scatter_ranks_directly);
-    }
-    if (status != cudaSuccess)
-    {
-        state->status = status;
-        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
-        return status;
-    }
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+    return status;
+}
 
-    if (storage->num_unsorted_segments == 0)
-    {
-        state->suffix_sort_done = true;
-        state->status = cudaSuccess;
-        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_MERGE;
-        return cudaSuccess;
-    }
-
-    status = libcubwt_update_suffix_sorting_keys_enqueue(storage, state->reduced_n, state->iteration, state->depth, &state->update_finish_required);
+static cudaError_t libcubwt_forward_state_finish_rank_segment(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+{
+    cudaError_t status = libcubwt_rank_and_segment_suffixes_finish(storage, state->reduced_n, state->iteration, state->rank_scatter_ranks_directly);
     if (status == cudaSuccess)
     {
-        status = libcubwt_update_suffix_sorting_keys_finish(storage, state->reduced_n, state->depth, state->update_finish_required);
-    }
-    if (status == cudaSuccess)
-    {
-        status = libcubwt_sort_segmented_suffixes_by_rank(storage, state->reduced_n);
-    }
-
-    if (status == cudaSuccess)
-    {
-        state->iteration += 1;
-        state->depth *= 2;
-        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT;
+        if (storage->num_unsorted_segments == 0)
+        {
+            state->suffix_sort_done = true;
+            state->phase = LIBCUBWT_BWT_FORWARD_PHASE_MERGE;
+        }
+        else
+        {
+            state->phase = LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE;
+        }
     }
     else
     {
@@ -2192,6 +2182,59 @@ static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_ST
     }
 
     state->status = status;
+    return status;
+}
+
+static cudaError_t libcubwt_forward_state_enqueue_update_keys(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+{
+    cudaError_t status = libcubwt_update_suffix_sorting_keys_enqueue(storage, state->reduced_n, state->iteration, state->depth, &state->update_finish_required);
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+    return status;
+}
+
+static cudaError_t libcubwt_forward_state_finish_update_keys(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+{
+    cudaError_t status = libcubwt_update_suffix_sorting_keys_finish(storage, state->reduced_n, state->depth, state->update_finish_required);
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+    return status;
+}
+
+static cudaError_t libcubwt_forward_state_sort_segmented_suffixes(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+{
+    cudaError_t status = libcubwt_sort_segmented_suffixes_by_rank(storage, state->reduced_n);
+    if (status == cudaSuccess)
+    {
+        state->iteration += 1;
+        state->depth *= 2;
+    }
+
+    state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_ENQUEUE : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+    return status;
+}
+
+static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+{
+    cudaError_t status = libcubwt_forward_state_enqueue_rank_segment(storage, state);
+    if (status == cudaSuccess)
+    {
+        status = libcubwt_forward_state_finish_rank_segment(storage, state);
+    }
+    if (status == cudaSuccess && state->phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE)
+    {
+        status = libcubwt_forward_state_enqueue_update_keys(storage, state);
+    }
+    if (status == cudaSuccess && state->phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH)
+    {
+        status = libcubwt_forward_state_finish_update_keys(storage, state);
+    }
+    if (status == cudaSuccess && state->phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT)
+    {
+        status = libcubwt_forward_state_sort_segmented_suffixes(storage, state);
+    }
+
     return status;
 }
 
@@ -2364,8 +2407,24 @@ static cudaError_t libcubwt_forward_state_run_synchronous(LIBCUBWT_DEVICE_STORAG
                 libcubwt_forward_state_begin(storage, state, input_copy_kind);
                 break;
 
-            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT:
-                libcubwt_forward_state_advance_suffix_sort(storage, state);
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_ENQUEUE:
+                libcubwt_forward_state_enqueue_rank_segment(storage, state);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH:
+                libcubwt_forward_state_finish_rank_segment(storage, state);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE:
+                libcubwt_forward_state_enqueue_update_keys(storage, state);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH:
+                libcubwt_forward_state_finish_update_keys(storage, state);
+                break;
+
+            case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT:
+                libcubwt_forward_state_sort_segmented_suffixes(storage, state);
                 break;
 
             case LIBCUBWT_BWT_FORWARD_PHASE_MERGE:
@@ -2715,6 +2774,111 @@ int64_t libcubwt_bwt_device(void * device_storage, const uint8_t * T, uint8_t * 
     }
 
     return libcubwt_get_error_code(status);
+}
+
+int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, uint8_t ** L, const int64_t * n, int64_t * primary_indexes, int64_t count)
+{
+    if ((device_storages == NULL) || (T == NULL) || (L == NULL) || (n == NULL) || (primary_indexes == NULL) || (count < 0))
+    {
+        return LIBCUBWT_BAD_PARAMETER;
+    }
+
+    std::vector<LIBCUBWT_DEVICE_STORAGE *> storages((size_t)count);
+    std::vector<LIBCUBWT_BWT_FORWARD_STATE> states;
+    std::vector<uint32_t> indexes((size_t)count, 0);
+    states.reserve((size_t)count);
+
+    for (int64_t chunk = 0; chunk < count; chunk += 1)
+    {
+        LIBCUBWT_DEVICE_STORAGE * storage = (LIBCUBWT_DEVICE_STORAGE *)device_storages[chunk];
+        if ((storage == NULL) || (T[chunk] == NULL) || (L[chunk] == NULL) || (n[chunk] < 16) || (n[chunk] > storage->max_length))
+        {
+            return LIBCUBWT_BAD_PARAMETER;
+        }
+
+        storages[(size_t)chunk] = storage;
+        states.push_back(libcubwt_make_forward_state(T[chunk], n[chunk], n[chunk]));
+    }
+
+    bool any_active = true;
+    while (any_active)
+    {
+        any_active = false;
+
+        for (int64_t chunk = 0; chunk < count; chunk += 1)
+        {
+            LIBCUBWT_BWT_FORWARD_STATE * state = &states[(size_t)chunk];
+            LIBCUBWT_DEVICE_STORAGE * storage = storages[(size_t)chunk];
+            cudaError_t status = cudaSuccess;
+
+            switch (state->phase)
+            {
+                case LIBCUBWT_BWT_FORWARD_PHASE_BEGIN:
+                    status = libcubwt_forward_state_begin(storage, state, cudaMemcpyDeviceToDevice);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_ENQUEUE:
+                    status = libcubwt_forward_state_enqueue_rank_segment(storage, state);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH:
+                    status = libcubwt_forward_state_finish_rank_segment(storage, state);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE:
+                    status = libcubwt_forward_state_enqueue_update_keys(storage, state);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH:
+                    status = libcubwt_forward_state_finish_update_keys(storage, state);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT:
+                    status = libcubwt_forward_state_sort_segmented_suffixes(storage, state);
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_MERGE:
+                    status = libcubwt_forward_state_finish_merge(storage, state, &indexes[(size_t)chunk]);
+                    if (status == cudaSuccess)
+                    {
+                        status = libcubwt_copy_burrows_wheeler_transform_device(storage, T[chunk], L[chunk], n[chunk], indexes[(size_t)chunk]);
+                    }
+                    if (status == cudaSuccess)
+                    {
+                        primary_indexes[chunk] = indexes[(size_t)chunk];
+                    }
+                    else
+                    {
+                        state->status = status;
+                        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
+                    }
+                    break;
+
+                case LIBCUBWT_BWT_FORWARD_PHASE_DONE:
+                case LIBCUBWT_BWT_FORWARD_PHASE_ERROR:
+                    break;
+            }
+
+            if (status != cudaSuccess)
+            {
+                return libcubwt_get_error_code(status);
+            }
+
+            any_active = any_active ||
+                (state->phase != LIBCUBWT_BWT_FORWARD_PHASE_DONE &&
+                 state->phase != LIBCUBWT_BWT_FORWARD_PHASE_ERROR);
+        }
+    }
+
+    for (int64_t chunk = 0; chunk < count; chunk += 1)
+    {
+        if (states[(size_t)chunk].phase == LIBCUBWT_BWT_FORWARD_PHASE_ERROR)
+        {
+            return libcubwt_get_error_code(states[(size_t)chunk].status);
+        }
+    }
+
+    return LIBCUBWT_NO_ERROR;
 }
 
 int64_t libcubwt_bwt_aux(void * device_storage, const uint8_t * T, uint8_t * L, int64_t n, int64_t r, uint32_t * I)

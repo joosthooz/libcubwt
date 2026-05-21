@@ -96,6 +96,18 @@ extern "C" {
     int64_t libcubwt_bwt_device(void * device_storage, const uint8_t * T, uint8_t * L, int64_t n);
 
     /**
+    * Constructs BWTs for multiple device-resident strings using caller-provided storage objects.
+    * @param device_storages [0..count-1] Previously allocated storage objects, one per string.
+    * @param T [0..count-1] Input strings in device memory.
+    * @param L [0..count-1] Output strings in device memory.
+    * @param n [0..count-1] Input lengths.
+    * @param primary_indexes [0..count-1] Output primary indexes.
+    * @param count Number of strings to transform.
+    * @return LIBCUBWT_NO_ERROR if no error occurred, libcubwt error code otherwise.
+    */
+    int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, uint8_t ** L, const int64_t * n, int64_t * primary_indexes, int64_t count);
+
+    /**
     * Constructs the Burrows-Wheeler Transform (BWT) of a given string with auxiliary indexes.
     * @param device_storage The previously allocated storage on the CUDA device.
     * @param T [0..n-1] The input string.
