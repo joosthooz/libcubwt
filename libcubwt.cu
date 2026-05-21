@@ -146,6 +146,15 @@ typedef struct LIBCUBWT_DEVICE_STORAGE
     cudaStream_t    cuda_stream;
 } LIBCUBWT_DEVICE_STORAGE;
 
+typedef enum LIBCUBWT_BWT_FORWARD_PHASE
+{
+    LIBCUBWT_BWT_FORWARD_PHASE_BEGIN,
+    LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT,
+    LIBCUBWT_BWT_FORWARD_PHASE_MERGE,
+    LIBCUBWT_BWT_FORWARD_PHASE_DONE,
+    LIBCUBWT_BWT_FORWARD_PHASE_ERROR
+} LIBCUBWT_BWT_FORWARD_PHASE;
+
 typedef struct LIBCUBWT_BWT_FORWARD_STATE
 {
     const uint8_t * input;
@@ -159,6 +168,7 @@ typedef struct LIBCUBWT_BWT_FORWARD_STATE
     bool            rank_scatter_ranks_directly;
     bool            update_finish_required;
     bool            suffix_sort_done;
+    LIBCUBWT_BWT_FORWARD_PHASE phase;
     cudaError_t     status;
 } LIBCUBWT_BWT_FORWARD_STATE;
 
@@ -2113,6 +2123,7 @@ static LIBCUBWT_BWT_FORWARD_STATE libcubwt_make_forward_state(const uint8_t * T,
     state.rank_scatter_ranks_directly = false;
     state.update_finish_required      = false;
     state.suffix_sort_done            = false;
+    state.phase                       = LIBCUBWT_BWT_FORWARD_PHASE_BEGIN;
     state.status                      = cudaSuccess;
     return state;
 }
@@ -2133,6 +2144,7 @@ static cudaError_t libcubwt_forward_state_begin(LIBCUBWT_DEVICE_STORAGE * storag
     }
 
     state->status = status;
+    state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     return status;
 }
 
@@ -2146,6 +2158,7 @@ static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_ST
     if (status != cudaSuccess)
     {
         state->status = status;
+        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
         return status;
     }
 
@@ -2153,6 +2166,7 @@ static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_ST
     {
         state->suffix_sort_done = true;
         state->status = cudaSuccess;
+        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_MERGE;
         return cudaSuccess;
     }
 
@@ -2170,6 +2184,11 @@ static cudaError_t libcubwt_forward_state_advance_suffix_sort(LIBCUBWT_DEVICE_ST
     {
         state->iteration += 1;
         state->depth *= 2;
+        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT;
+    }
+    else
+    {
+        state->phase = LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     }
 
     state->status = status;
@@ -2336,6 +2355,7 @@ static cudaError_t libcubwt_compute_burrows_wheeler_transform(LIBCUBWT_DEVICE_ST
 
             if (status == cudaSuccess)
             {
+                state.phase = LIBCUBWT_BWT_FORWARD_PHASE_DONE;
                 uint32_t * buffer = ((sizeof(uint32_t) * num_indexes) <= storage->host_pinned_storage_size) ? (uint32_t *)storage->host_pinned_storage : I;
 
                 status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(buffer, storage->device_descriptors_small, sizeof(uint32_t) * num_indexes, cudaMemcpyDeviceToHost, storage->cuda_stream), status);
