@@ -35,6 +35,10 @@ Please see the file LICENSE for full copyright and license details.
 #include <cub/cub.cuh>
 #include <cuda.h>
 
+#include <rmm/cuda_stream_view.hpp>
+#include <rmm/mr/device/device_memory_resource.hpp>
+#include <rmm/mr/device/per_device_resource.hpp>
+
 #include <utility>
 
 #include <thrust/iterator/transform_iterator.h>
@@ -124,6 +128,7 @@ typedef struct LIBCUBWT_DEVICE_STORAGE
 
     void *          device_storage;
     size_t          device_storage_size;
+    rmm::mr::device_memory_resource * device_memory_resource;
 
     int32_t         device_L2_cache_bits;
     int32_t         device_multiprocessor_count;
@@ -2332,14 +2337,26 @@ int64_t libcubwt_allocate_device_storage(void ** device_storage, int64_t max_len
                 storage->device_storage_size += (num_descriptors + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint4);
                 storage->device_storage_size += (num_descriptors + (int64_t)2 * CUDA_DEVICE_PADDING) * sizeof(uint2);
 
-                status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMalloc((void **)&storage->device_storage, storage->device_storage_size), status);
+                status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamCreate(&storage->cuda_stream), status);
+                if (status == cudaSuccess)
+                {
+                    storage->device_memory_resource = rmm::mr::get_current_device_resource();
+                    try
+                    {
+                        storage->device_storage = storage->device_memory_resource->allocate_sync(
+                            storage->device_storage_size);
+                    }
+                    catch (...)
+                    {
+                        status = cudaErrorMemoryAllocation;
+                    }
+                }
 
                 if (status == cudaSuccess)
                 {
                     storage->host_pinned_storage_size = (storage->device_multiprocessor_max_threads * storage->device_multiprocessor_count) * 6 * sizeof(uint32_t);
 
                     status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMallocHost((void **)&storage->host_pinned_storage, storage->host_pinned_storage_size), status);
-                    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamCreate(&storage->cuda_stream), status);
                 }
             }
 
@@ -2395,9 +2412,25 @@ int64_t libcubwt_free_device_storage(void * device_storage)
     {
         if (storage->device_storage != NULL)
         {
-            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamDestroy(storage->cuda_stream), status);
+            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status);
+            try
+            {
+                storage->device_memory_resource->deallocate_sync(
+                    (void *)storage->device_storage,
+                    storage->device_storage_size);
+            }
+            catch (...)
+            {
+                status = cudaErrorMemoryAllocation;
+            }
+        }
+        if (storage->host_pinned_storage != NULL)
+        {
             status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaFreeHost((void *)storage->host_pinned_storage), status);
-            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaFree((void *)storage->device_storage), status);
+        }
+        if (storage->cuda_stream != NULL)
+        {
+            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamDestroy(storage->cuda_stream), status);
         }
 
         free(storage);
