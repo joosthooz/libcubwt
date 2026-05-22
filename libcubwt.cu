@@ -39,6 +39,7 @@ Please see the file LICENSE for full copyright and license details.
 #include <rmm/mr/device/device_memory_resource.hpp>
 #include <rmm/mr/device/per_device_resource.hpp>
 
+#include <cstdio>
 #include <cstdlib>
 #include <utility>
 #include <vector>
@@ -3819,9 +3820,27 @@ static cudaError_t libcubwt_unbwt_state_rank(LIBCUBWT_DEVICE_STORAGE * storage, 
     return status;
 }
 
+/* Sub-phase event accumulators for the COPY phase, used when
+   SIMPATICO_BWT_PROFILE_DECOMPRESS=1. To avoid serializing chunks via
+   per-chunk cudaEventSynchronize, we only instrument the FIRST chunk per
+   wave (g_copy_subphase_capture flips false after a capture; the outer
+   batch loop resets it before each wave). Other chunks proceed without
+   events so their COPY phase runs concurrently. */
+struct libcubwt_unbwt_copy_subphase_ms { double staging_memcpy; double decode; double output_memcpy; };
+static thread_local libcubwt_unbwt_copy_subphase_ms g_copy_subphase_ms = {0.0, 0.0, 0.0};
+static thread_local bool g_copy_subphase_capture = false;
+
 static cudaError_t libcubwt_unbwt_state_copy(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_UNBWT_STATE * state)
 {
     cudaError_t status = cudaSuccess;
+    const bool profile_subphases = g_copy_subphase_capture;
+    if (profile_subphases) g_copy_subphase_capture = false;  // one-shot per wave
+
+    cudaEvent_t e0=NULL, e1=NULL, e2=NULL, e3=NULL;
+    if (profile_subphases) {
+        cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventCreate(&e3);
+        cudaEventRecord(e0, storage->cuda_stream);
+    }
 
     OffsetToPointerOperator<uint8_t, uint64_t> memcpy_from_operator { state->device_staging_area };
     OffsetToPointerOperator<uint8_t, uint32_t> memcpy_to_operator   { state->device_L };
@@ -3838,15 +3857,32 @@ static cudaError_t libcubwt_unbwt_state_copy(LIBCUBWT_DEVICE_STORAGE * storage, 
         (uint32_t)state->num_segments,
         storage->cuda_stream));
 
+    if (profile_subphases) cudaEventRecord(e1, storage->cuda_stream);
+
     if (status == cudaSuccess)
     {
         int32_t block_threads = libcubwt_unbwt_block_threads(storage, state->num_segments);
         libcubwt_launch_decode_segments_fallback(block_threads, state->num_segments, state->device_LF, state->device_offsets, state->device_segments_positions, state->device_segments_surveys, state->device_L, storage->cuda_stream);
     }
 
+    if (profile_subphases) cudaEventRecord(e2, storage->cuda_stream);
+
     if (status == cudaSuccess)
     {
         status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(state->U, state->device_L, (size_t)state->n, cudaMemcpyDeviceToDevice, storage->cuda_stream), status);
+    }
+
+    if (profile_subphases) {
+        cudaEventRecord(e3, storage->cuda_stream);
+        cudaEventSynchronize(e3);
+        float ms_stage=0, ms_decode=0, ms_out=0;
+        cudaEventElapsedTime(&ms_stage, e0, e1);
+        cudaEventElapsedTime(&ms_decode, e1, e2);
+        cudaEventElapsedTime(&ms_out, e2, e3);
+        g_copy_subphase_ms.staging_memcpy += ms_stage;
+        g_copy_subphase_ms.decode += ms_decode;
+        g_copy_subphase_ms.output_memcpy += ms_out;
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
     }
 
     state->status = status;
@@ -4043,6 +4079,21 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
         LIBCUBWT_UNBWT_PHASE_COPY,
     };
 
+    /* Optional per-phase timing for diagnostic profiling. Enabled by setting
+       SIMPATICO_BWT_PROFILE_DECOMPRESS=1 in the environment. */
+    const bool profile_phases = std::getenv("SIMPATICO_BWT_PROFILE_DECOMPRESS") != NULL;
+    double phase_ms[4] = {0.0, 0.0, 0.0, 0.0};
+    int phase_count[4] = {0, 0, 0, 0};
+    auto phase_index = [](LIBCUBWT_UNBWT_PHASE p) -> int {
+        switch (p) {
+            case LIBCUBWT_UNBWT_PHASE_BEGIN:  return 0;
+            case LIBCUBWT_UNBWT_PHASE_SURVEY: return 1;
+            case LIBCUBWT_UNBWT_PHASE_RANK:   return 2;
+            case LIBCUBWT_UNBWT_PHASE_COPY:   return 3;
+            default: return -1;
+        }
+    };
+
     bool any_active = true;
     while (any_active)
     {
@@ -4050,6 +4101,18 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
 
         for (LIBCUBWT_UNBWT_PHASE phase : phases)
         {
+            cudaEvent_t phase_start = NULL, phase_end = NULL;
+            bool any_dispatched = false;
+            if (profile_phases) {
+                cudaEventCreate(&phase_start);
+                cudaEventCreate(&phase_end);
+                // Arm one-shot sub-phase capture on the FIRST chunk's COPY only.
+                // The other chunks run COPY without events so they stay concurrent.
+                if (phase == LIBCUBWT_UNBWT_PHASE_COPY) {
+                    g_copy_subphase_capture = true;
+                }
+            }
+
             for (int64_t chunk = 0; chunk < count; chunk += 1)
             {
                 LIBCUBWT_UNBWT_STATE * state = &states[(size_t)chunk];
@@ -4058,6 +4121,11 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
 
                 if (state->phase == phase)
                 {
+                    if (profile_phases && !any_dispatched) {
+                        cudaEventRecord(phase_start, storage->cuda_stream);
+                    }
+                    any_dispatched = true;
+
                     switch (phase)
                     {
                         case LIBCUBWT_UNBWT_PHASE_BEGIN:
@@ -4084,6 +4152,10 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
 
                 if (status != cudaSuccess)
                 {
+                    if (profile_phases) {
+                        if (phase_start) cudaEventDestroy(phase_start);
+                        if (phase_end) cudaEventDestroy(phase_end);
+                    }
                     return libcubwt_get_error_code(status);
                 }
 
@@ -4091,7 +4163,51 @@ int64_t libcubwt_unbwt_device_batch(void ** device_storages, const uint8_t ** T,
                     (state->phase != LIBCUBWT_UNBWT_PHASE_DONE &&
                      state->phase != LIBCUBWT_UNBWT_PHASE_ERROR);
             }
+
+            if (profile_phases && any_dispatched) {
+                // Record end on the same stream and synchronize to flush all chunk streams.
+                // Phases are dispatched across multiple streams (one per chunk); sync the
+                // device to ensure phase_end captures the latest completion across all.
+                cudaDeviceSynchronize();
+                cudaEventRecord(phase_end, storages[0]->cuda_stream);
+                cudaEventSynchronize(phase_end);
+                float ms = 0.0f;
+                cudaEventElapsedTime(&ms, phase_start, phase_end);
+                int idx = phase_index(phase);
+                if (idx >= 0) {
+                    phase_ms[idx] += static_cast<double>(ms);
+                    phase_count[idx] += 1;
+                }
+            }
+            if (profile_phases) {
+                if (phase_start) cudaEventDestroy(phase_start);
+                if (phase_end) cudaEventDestroy(phase_end);
+            }
         }
+    }
+
+    if (profile_phases) {
+        double total = phase_ms[0] + phase_ms[1] + phase_ms[2] + phase_ms[3];
+        const char* names[4] = {"BEGIN(hist+LF)", "SURVEY(mark+survey)", "RANK(jump x log)", "COPY total"};
+        fprintf(stderr, "[BWT decompress phases] count=%lld total=%.3f ms\n",
+                (long long)count, total);
+        for (int i = 0; i < 4; ++i) {
+            double pct = total > 0 ? 100.0 * phase_ms[i] / total : 0.0;
+            fprintf(stderr, "  %-22s %.3f ms (%5.1f%%) over %d waves\n",
+                    names[i], phase_ms[i], pct, phase_count[i]);
+        }
+        double copy_sum = g_copy_subphase_ms.staging_memcpy + g_copy_subphase_ms.decode + g_copy_subphase_ms.output_memcpy;
+        fprintf(stderr, "  COPY breakdown (sum across chunks, not wall):\n");
+        fprintf(stderr, "    staging_memcpy        %.3f ms (%5.1f%% of COPY-sum)\n",
+                g_copy_subphase_ms.staging_memcpy,
+                copy_sum > 0 ? 100.0 * g_copy_subphase_ms.staging_memcpy / copy_sum : 0.0);
+        fprintf(stderr, "    decode_segments_fallback %.3f ms (%5.1f%%)\n",
+                g_copy_subphase_ms.decode,
+                copy_sum > 0 ? 100.0 * g_copy_subphase_ms.decode / copy_sum : 0.0);
+        fprintf(stderr, "    output_memcpy         %.3f ms (%5.1f%%)\n",
+                g_copy_subphase_ms.output_memcpy,
+                copy_sum > 0 ? 100.0 * g_copy_subphase_ms.output_memcpy / copy_sum : 0.0);
+        g_copy_subphase_ms = {0.0, 0.0, 0.0};
     }
 
     for (int64_t chunk = 0; chunk < count; chunk += 1)
