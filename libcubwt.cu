@@ -39,6 +39,7 @@ Please see the file LICENSE for full copyright and license details.
 #include <rmm/mr/device/device_memory_resource.hpp>
 #include <rmm/mr/device/per_device_resource.hpp>
 
+#include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <utility>
@@ -174,6 +175,8 @@ typedef struct LIBCUBWT_BWT_FORWARD_STATE
     int64_t         depth;
     bool            rank_scatter_ranks_directly;
     bool            update_finish_required;
+    bool            update_direct_path;
+    bool            update_gather_keys_directly;
     bool            suffix_sort_done;
     LIBCUBWT_BWT_FORWARD_PHASE phase;
     cudaError_t     status;
@@ -186,6 +189,118 @@ static int64_t libcubwt_get_error_code(cudaError_t status)
         status == cudaErrorDevicesUnavailable   ? LIBCUBWT_GPU_NOT_SUPPORTED :
         status == cudaErrorNoDevice             ? LIBCUBWT_GPU_NOT_SUPPORTED :
         LIBCUBWT_GPU_ERROR;
+}
+
+static bool libcubwt_trace_forward_sort_enabled()
+{
+    const char * value = std::getenv("SIMPATICO_BWT_TRACE_FORWARD_SORT");
+    return (value != NULL) && (value[0] != '\0') && (value[0] != '0');
+}
+
+static bool libcubwt_force_compact_suffix_keys()
+{
+    const char * value = std::getenv("SIMPATICO_BWT_FORCE_COMPACT_SUFFIX_KEYS");
+    return (value != NULL) && (value[0] != '\0') && (value[0] != '0');
+}
+
+static uint32_t libcubwt_small_segment_sort_threshold()
+{
+    const char * value = std::getenv("SIMPATICO_BWT_SMALL_SEGMENT_SORT");
+    if ((value == NULL) || (value[0] == '\0') || (value[0] == '0'))
+    {
+        return 0;
+    }
+
+    char * end = NULL;
+    long parsed = std::strtol(value, &end, 10);
+    if ((end == value) || (parsed <= 1))
+    {
+        return 64;
+    }
+    return (uint32_t)std::min((long)64, parsed);
+}
+
+static cudaError_t libcubwt_trace_segmented_sort_shape(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n)
+{
+    uint32_t num_segments = storage->num_unsorted_segments;
+    if (num_segments == 0)
+    {
+        return cudaSuccess;
+    }
+
+    std::vector<uint32_t> offsets((size_t)num_segments * 2);
+    cudaError_t status = cudaMemcpyAsync(offsets.data(), storage->device_offsets, num_segments * sizeof(uint32_t), cudaMemcpyDeviceToHost, storage->cuda_stream);
+    if (status == cudaSuccess)
+    {
+        status = cudaMemcpyAsync(offsets.data() + num_segments, storage->device_offsets + (n / 2), num_segments * sizeof(uint32_t), cudaMemcpyDeviceToHost, storage->cuda_stream);
+    }
+    if (status == cudaSuccess)
+    {
+        status = cudaStreamSynchronize(storage->cuda_stream);
+    }
+    if (status != cudaSuccess)
+    {
+        return status;
+    }
+
+    std::vector<uint32_t> sizes((size_t)num_segments);
+    uint64_t total = 0;
+    uint32_t max_size = 0;
+    uint32_t bins[12] = {};
+    for (uint32_t segment = 0; segment < num_segments; segment += 1)
+    {
+        uint32_t begin = offsets[segment];
+        uint32_t end = offsets[(size_t)num_segments + segment];
+        uint32_t size = end > begin ? end - begin : 0;
+        sizes[segment] = size;
+        total += size;
+        max_size = max_size < size ? size : max_size;
+
+        uint32_t bin = size == 0 ? 0 :
+            size <= 4 ? 1 :
+            size <= 16 ? 2 :
+            size <= 64 ? 3 :
+            size <= 256 ? 4 :
+            size <= 1024 ? 5 :
+            size <= 4096 ? 6 :
+            size <= 16384 ? 7 :
+            size <= 65536 ? 8 :
+            size <= 262144 ? 9 :
+            size <= 1048576 ? 10 : 11;
+        bins[bin] += 1;
+    }
+
+    std::sort(sizes.begin(), sizes.end());
+    uint32_t p50 = sizes[(size_t)num_segments / 2];
+    uint32_t p90 = sizes[((size_t)num_segments * 90) / 100];
+    uint32_t p99 = sizes[((size_t)num_segments * 99) / 100];
+    double avg = (double)total / (double)num_segments;
+
+    std::fprintf(
+        stderr,
+        "simpatico_bwt_forward,phase=segment_shape,n=%lld,segments=%u,total=%llu,avg=%.2f,p50=%u,p90=%u,p99=%u,max=%u,b0=%u,b1_4=%u,b5_16=%u,b17_64=%u,b65_256=%u,b257_1k=%u,b1k_4k=%u,b4k_16k=%u,b16k_64k=%u,b64k_256k=%u,b256k_1m=%u,bgt1m=%u\n",
+        (long long)n,
+        num_segments,
+        (unsigned long long)total,
+        avg,
+        p50,
+        p90,
+        p99,
+        max_size,
+        bins[0],
+        bins[1],
+        bins[2],
+        bins[3],
+        bins[4],
+        bins[5],
+        bins[6],
+        bins[7],
+        bins[8],
+        bins[9],
+        bins[10],
+        bins[11]);
+
+    return cudaSuccess;
 }
 
 static cudaError_t libcubwt_cuda_safe_call(const char * filename, int32_t line, cudaError_t result, cudaError_t status = cudaSuccess)
@@ -1491,9 +1606,9 @@ static cudaError_t libcubwt_rank_and_segment_suffixes_enqueue(LIBCUBWT_DEVICE_ST
     return status;
 }
 
-static cudaError_t libcubwt_rank_and_segment_suffixes_finish(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, int64_t iteration, bool scatter_ranks_directly)
+static cudaError_t libcubwt_rank_and_segment_suffixes_finish(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, int64_t iteration, bool scatter_ranks_directly, bool stream_synchronized = false)
 {
-    cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream));
+    cudaError_t status = stream_synchronized ? cudaSuccess : libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream));
 
     if (status == cudaSuccess)
     {
@@ -1517,6 +1632,19 @@ static cudaError_t libcubwt_rank_and_segment_suffixes_finish(LIBCUBWT_DEVICE_STO
                     status = libcubwt_scatter_values_uint32(storage, storage->device_temp_SA, storage->device_temp_ISA, storage->device_ISA, num_updated_suffixes, n, storage->device_keys, storage->device_temp_keys);
                 }
             }
+        }
+
+        if (libcubwt_trace_forward_sort_enabled())
+        {
+            std::fprintf(
+                stderr,
+                "simpatico_bwt_forward,phase=rank_finish,n=%lld,iteration=%lld,depth=%lld,scatter_direct=%d,unsorted_segments=%u,unsorted_suffixes=%u\n",
+                (long long)n,
+                (long long)iteration,
+                (long long)(4LL << iteration),
+                scatter_ranks_directly ? 1 : 0,
+                storage->num_unsorted_segments,
+                storage->num_unsorted_suffixes);
         }
     }
 
@@ -1701,15 +1829,29 @@ static void libcubwt_update_suffix_sorting_keys_kernel(const uint8_t * RESTRICT 
     }
 }
 
-static cudaError_t libcubwt_update_suffix_sorting_keys_enqueue(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, int64_t iteration, int64_t depth, bool * finish_required)
+static cudaError_t libcubwt_update_suffix_sorting_keys_enqueue(
+    LIBCUBWT_DEVICE_STORAGE * storage,
+    int64_t n,
+    int64_t iteration,
+    int64_t depth,
+    bool * finish_required,
+    bool * direct_path_out = NULL,
+    bool * gather_keys_directly_out = NULL)
 {
     cudaError_t status                  = cudaSuccess;
     int64_t     n_ranking_blocks        = (n + storage->cuda_block_threads * 4 - 1) / (storage->cuda_block_threads * 4);
     bool        gather_keys_directly    = (n <= ((int64_t)1 << (storage->device_L2_cache_bits - 2))) || (n > ((int64_t)1 << (storage->device_L2_cache_bits - 2 + 8)));
+    if (libcubwt_force_compact_suffix_keys())
+    {
+        gather_keys_directly = false;
+    }
+    bool        direct_path              = gather_keys_directly || (storage->num_unsorted_suffixes <= (n / 4));
 
-    *finish_required = !(gather_keys_directly || (storage->num_unsorted_suffixes <= (n / 4)));
+    *finish_required = !direct_path;
+    if (direct_path_out != NULL) { *direct_path_out = direct_path; }
+    if (gather_keys_directly_out != NULL) { *gather_keys_directly_out = gather_keys_directly; }
 
-    if (gather_keys_directly || (storage->num_unsorted_suffixes <= (n / 4)))
+    if (direct_path)
     {
         libcubwt_update_suffix_sorting_keys_kernel<<<(uint32_t)n_ranking_blocks, storage->cuda_block_threads, 0, storage->cuda_stream>>>(storage->device_heads, storage->device_SA, storage->device_ISA + depth, storage->device_keys);
     }
@@ -1738,14 +1880,14 @@ static cudaError_t libcubwt_update_suffix_sorting_keys_enqueue(LIBCUBWT_DEVICE_S
     return status;
 }
 
-static cudaError_t libcubwt_update_suffix_sorting_keys_finish(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, int64_t depth, bool finish_required)
+static cudaError_t libcubwt_update_suffix_sorting_keys_finish(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, int64_t depth, bool finish_required, bool stream_synchronized = false)
 {
     if (!finish_required)
     {
         return cudaSuccess;
     }
 
-    cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream));
+    cudaError_t status = stream_synchronized ? cudaSuccess : libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream));
 
     if (status == cudaSuccess)
     {
@@ -1754,6 +1896,16 @@ static cudaError_t libcubwt_update_suffix_sorting_keys_finish(LIBCUBWT_DEVICE_ST
         if (storage->num_unsorted_suffixes > 0)
         {
             status = libcubwt_gather_scatter_values_uint32(storage, storage->device_temp_SA, storage->device_ISA + depth, storage->device_temp_keys, storage->device_keys, storage->num_unsorted_suffixes, n, storage->device_temp_ISA, storage->device_keys);
+        }
+
+        if (libcubwt_trace_forward_sort_enabled())
+        {
+            std::fprintf(
+                stderr,
+                "simpatico_bwt_forward,phase=update_finish,n=%lld,depth=%lld,finish_required=1,updated_suffixes=%u\n",
+                (long long)n,
+                (long long)depth,
+                storage->num_unsorted_suffixes);
         }
     }
 
@@ -1771,12 +1923,174 @@ static cudaError_t libcubwt_update_suffix_sorting_keys(LIBCUBWT_DEVICE_STORAGE *
     return status;
 }
 
+template <uint32_t max_items>
+__global__ __launch_bounds__(max_items)
+static void libcubwt_sort_small_segments_by_rank_kernel(uint32_t * RESTRICT keys, uint32_t * RESTRICT values, const uint32_t * RESTRICT offsets_begin, const uint32_t * RESTRICT offsets_end, uint32_t num_segments)
+{
+    __shared__ uint32_t shared_keys[max_items];
+    __shared__ uint32_t shared_values[max_items];
+
+    uint32_t segment = blockIdx.x;
+    if (segment >= num_segments)
+    {
+        return;
+    }
+
+    uint32_t begin = offsets_begin[segment];
+    uint32_t end = offsets_end[segment];
+    uint32_t count = end > begin ? end - begin : 0;
+    uint32_t lane = threadIdx.x;
+
+    if (lane < max_items)
+    {
+        if (lane < count)
+        {
+            shared_keys[lane] = keys[begin + lane];
+            shared_values[lane] = values[begin + lane];
+        }
+        else
+        {
+            shared_keys[lane] = (uint32_t)-1;
+            shared_values[lane] = 0;
+        }
+    }
+
+    __syncthreads();
+
+    for (uint32_t k = 2; k <= max_items; k <<= 1)
+    {
+        for (uint32_t j = k >> 1; j > 0; j >>= 1)
+        {
+            uint32_t ixj = lane ^ j;
+            if (ixj > lane)
+            {
+                uint32_t key_a = shared_keys[lane];
+                uint32_t key_b = shared_keys[ixj];
+                uint32_t val_a = shared_values[lane];
+                uint32_t val_b = shared_values[ixj];
+                bool ascending = (lane & k) == 0;
+                bool swap_pair = ascending ? (key_a > key_b) : (key_a < key_b);
+                if (swap_pair)
+                {
+                    shared_keys[lane] = key_b;
+                    shared_keys[ixj] = key_a;
+                    shared_values[lane] = val_b;
+                    shared_values[ixj] = val_a;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    if (lane < count)
+    {
+        keys[begin + lane] = shared_keys[lane];
+        values[begin + lane] = shared_values[lane];
+    }
+}
+
+__global__ __launch_bounds__(256)
+static void libcubwt_check_small_segments_kernel(const uint32_t * RESTRICT offsets_begin, const uint32_t * RESTRICT offsets_end, uint32_t num_segments, uint32_t threshold, uint32_t * RESTRICT has_large_segment)
+{
+    uint32_t segment = blockIdx.x * blockDim.x + threadIdx.x;
+    if (segment < num_segments)
+    {
+        uint32_t begin = offsets_begin[segment];
+        uint32_t end = offsets_end[segment];
+        uint32_t size = end > begin ? end - begin : 0;
+        if (size > threshold)
+        {
+            atomicExch(has_large_segment, 1);
+        }
+    }
+}
+
+static cudaError_t libcubwt_try_sort_small_segments_by_rank(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n, bool * routed_to_small_sort)
+{
+    *routed_to_small_sort = false;
+
+    uint32_t threshold = libcubwt_small_segment_sort_threshold();
+    uint32_t num_segments = storage->num_unsorted_segments;
+    if ((threshold == 0) || (num_segments == 0))
+    {
+        return cudaSuccess;
+    }
+
+    uint32_t * device_has_large_segment = (uint32_t *)storage->device_descriptors_small;
+    uint32_t host_has_large_segment = 0;
+    uint32_t grid_size = (num_segments + 255) / 256;
+
+    cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemsetAsync(device_has_large_segment, 0, sizeof(uint32_t), storage->cuda_stream));
+    libcubwt_check_small_segments_kernel<<<grid_size, 256, 0, storage->cuda_stream>>>(
+        storage->device_offsets,
+        storage->device_offsets + (n / 2),
+        num_segments,
+        threshold,
+        device_has_large_segment);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaGetLastError(), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaMemcpyAsync(&host_has_large_segment, device_has_large_segment, sizeof(uint32_t), cudaMemcpyDeviceToHost, storage->cuda_stream), status);
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(storage->cuda_stream), status);
+    if (status != cudaSuccess)
+    {
+        return status;
+    }
+
+    if (host_has_large_segment != 0)
+    {
+        return cudaSuccess;
+    }
+
+    if (libcubwt_trace_forward_sort_enabled())
+    {
+        std::fprintf(
+            stderr,
+            "simpatico_bwt_forward,phase=small_segment_sort,n=%lld,segments=%u,threshold=%u,max=%u\n",
+            (long long)n,
+            num_segments,
+            threshold,
+            threshold);
+    }
+
+    libcubwt_sort_small_segments_by_rank_kernel<64><<<num_segments, 64, 0, storage->cuda_stream>>>(
+        storage->device_keys,
+        storage->device_SA,
+        storage->device_offsets,
+        storage->device_offsets + (n / 2),
+        num_segments);
+
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaGetLastError());
+    *routed_to_small_sort = status == cudaSuccess;
+    return status;
+}
+
 static cudaError_t libcubwt_sort_segmented_suffixes_by_rank(LIBCUBWT_DEVICE_STORAGE * storage, int64_t n)
 {
+    cudaError_t status = cudaSuccess;
+    if (libcubwt_trace_forward_sort_enabled())
+    {
+        std::fprintf(
+            stderr,
+            "simpatico_bwt_forward,phase=segmented_sort,n=%lld,unsorted_segments=%u,unsorted_suffixes=%u\n",
+            (long long)n,
+            storage->num_unsorted_segments,
+            storage->num_unsorted_suffixes);
+        status = libcubwt_trace_segmented_sort_shape(storage, n);
+    }
+
+    bool routed_to_small_sort = false;
+    if (status == cudaSuccess)
+    {
+        status = libcubwt_try_sort_small_segments_by_rank(storage, n, &routed_to_small_sort);
+    }
+    if (status != cudaSuccess || routed_to_small_sort)
+    {
+        return status;
+    }
+
     cub::DoubleBuffer<uint32_t> d_keys(storage->device_keys, storage->device_temp_keys);
     cub::DoubleBuffer<uint32_t> d_values(storage->device_SA, storage->device_temp_SA);
 
-    cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceSegmentedSort::SortPairs(
+    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cub::DeviceSegmentedSort::SortPairs(
         storage->device_ssort_temp_storage, storage->device_ssort_temp_storage_size,
         d_keys, d_values,
         (int)storage->num_unsorted_suffixes, (int)storage->num_unsorted_segments,
@@ -2129,6 +2443,8 @@ static LIBCUBWT_BWT_FORWARD_STATE libcubwt_make_forward_state(const uint8_t * T,
     state.depth                       = 4;
     state.rank_scatter_ranks_directly = false;
     state.update_finish_required      = false;
+    state.update_direct_path          = true;
+    state.update_gather_keys_directly = false;
     state.suffix_sort_done            = false;
     state.phase                       = LIBCUBWT_BWT_FORWARD_PHASE_BEGIN;
     state.status                      = cudaSuccess;
@@ -2163,9 +2479,9 @@ static cudaError_t libcubwt_forward_state_enqueue_rank_segment(LIBCUBWT_DEVICE_S
     return status;
 }
 
-static cudaError_t libcubwt_forward_state_finish_rank_segment(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+static cudaError_t libcubwt_forward_state_finish_rank_segment(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state, bool stream_synchronized = false)
 {
-    cudaError_t status = libcubwt_rank_and_segment_suffixes_finish(storage, state->reduced_n, state->iteration, state->rank_scatter_ranks_directly);
+    cudaError_t status = libcubwt_rank_and_segment_suffixes_finish(storage, state->reduced_n, state->iteration, state->rank_scatter_ranks_directly, stream_synchronized);
     if (status == cudaSuccess)
     {
         if (storage->num_unsorted_segments == 0)
@@ -2189,15 +2505,35 @@ static cudaError_t libcubwt_forward_state_finish_rank_segment(LIBCUBWT_DEVICE_ST
 
 static cudaError_t libcubwt_forward_state_enqueue_update_keys(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
 {
-    cudaError_t status = libcubwt_update_suffix_sorting_keys_enqueue(storage, state->reduced_n, state->iteration, state->depth, &state->update_finish_required);
+    cudaError_t status = libcubwt_update_suffix_sorting_keys_enqueue(
+        storage,
+        state->reduced_n,
+        state->iteration,
+        state->depth,
+        &state->update_finish_required,
+        &state->update_direct_path,
+        &state->update_gather_keys_directly);
     state->status = status;
     state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     return status;
 }
 
-static cudaError_t libcubwt_forward_state_finish_update_keys(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state)
+static cudaError_t libcubwt_forward_state_finish_update_keys(LIBCUBWT_DEVICE_STORAGE * storage, LIBCUBWT_BWT_FORWARD_STATE * state, bool stream_synchronized = false)
 {
-    cudaError_t status = libcubwt_update_suffix_sorting_keys_finish(storage, state->reduced_n, state->depth, state->update_finish_required);
+    if (!state->update_finish_required && libcubwt_trace_forward_sort_enabled())
+    {
+        std::fprintf(
+            stderr,
+            "simpatico_bwt_forward,phase=update_finish,n=%lld,iteration=%lld,depth=%lld,finish_required=0,path=%s,gather_keys_directly=%d,pre_update_unsorted_suffixes=%u\n",
+            (long long)state->reduced_n,
+            (long long)state->iteration,
+            (long long)state->depth,
+            state->update_direct_path ? "direct" : "compact",
+            state->update_gather_keys_directly ? 1 : 0,
+            storage->num_unsorted_suffixes);
+    }
+
+    cudaError_t status = libcubwt_update_suffix_sorting_keys_finish(storage, state->reduced_n, state->depth, state->update_finish_required, stream_synchronized);
     state->status = status;
     state->phase = status == cudaSuccess ? LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT : LIBCUBWT_BWT_FORWARD_PHASE_ERROR;
     return status;
@@ -2786,7 +3122,8 @@ static cudaError_t libcubwt_forward_state_run_batch_phase(
     uint8_t * L,
     int64_t n,
     uint32_t * index,
-    int64_t * primary_index)
+    int64_t * primary_index,
+    bool stream_synchronized)
 {
     if (state->phase != phase)
     {
@@ -2805,7 +3142,7 @@ static cudaError_t libcubwt_forward_state_run_batch_phase(
             break;
 
         case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH:
-            status = libcubwt_forward_state_finish_rank_segment(storage, state);
+            status = libcubwt_forward_state_finish_rank_segment(storage, state, stream_synchronized);
             break;
 
         case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_ENQUEUE:
@@ -2813,7 +3150,7 @@ static cudaError_t libcubwt_forward_state_run_batch_phase(
             break;
 
         case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH:
-            status = libcubwt_forward_state_finish_update_keys(storage, state);
+            status = libcubwt_forward_state_finish_update_keys(storage, state, stream_synchronized);
             break;
 
         case LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_SEGMENTED_SORT:
@@ -2855,6 +3192,7 @@ int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, u
     std::vector<LIBCUBWT_DEVICE_STORAGE *> storages((size_t)count);
     std::vector<LIBCUBWT_BWT_FORWARD_STATE> states;
     std::vector<uint32_t> indexes((size_t)count, 0);
+    std::vector<cudaEvent_t> phase_sync_events((size_t)count, NULL);
     states.reserve((size_t)count);
 
     for (int64_t chunk = 0; chunk < count; chunk += 1)
@@ -2867,6 +3205,19 @@ int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, u
 
         storages[(size_t)chunk] = storage;
         states.push_back(libcubwt_make_forward_state(T[chunk], n[chunk], n[chunk]));
+
+        cudaError_t status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaEventCreateWithFlags(&phase_sync_events[(size_t)chunk], cudaEventDisableTiming));
+        if (status != cudaSuccess)
+        {
+            for (int64_t event_chunk = 0; event_chunk <= chunk; event_chunk += 1)
+            {
+                if (phase_sync_events[(size_t)event_chunk] != NULL)
+                {
+                    cudaEventDestroy(phase_sync_events[(size_t)event_chunk]);
+                }
+            }
+            return libcubwt_get_error_code(status);
+        }
     }
 
     const LIBCUBWT_BWT_FORWARD_PHASE phases[] = {
@@ -2886,6 +3237,47 @@ int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, u
 
         for (LIBCUBWT_BWT_FORWARD_PHASE phase : phases)
         {
+            bool phase_synchronized = false;
+            if ((phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH) || (phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_UPDATE_FINISH))
+            {
+                bool needs_sync = false;
+                cudaStream_t coordinator_stream = NULL;
+                for (int64_t chunk = 0; chunk < count; chunk += 1)
+                {
+                    LIBCUBWT_BWT_FORWARD_STATE * state = &states[(size_t)chunk];
+                    bool chunk_needs_sync = state->phase == phase && (phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH || state->update_finish_required);
+                    needs_sync = needs_sync || chunk_needs_sync;
+                    if (chunk_needs_sync && coordinator_stream == NULL)
+                    {
+                        coordinator_stream = storages[(size_t)chunk]->cuda_stream;
+                    }
+                }
+                if (needs_sync)
+                {
+                    cudaError_t status = cudaSuccess;
+                    for (int64_t chunk = 0; chunk < count && status == cudaSuccess; chunk += 1)
+                    {
+                        LIBCUBWT_BWT_FORWARD_STATE * state = &states[(size_t)chunk];
+                        bool chunk_needs_sync = state->phase == phase && (phase == LIBCUBWT_BWT_FORWARD_PHASE_SUFFIX_SORT_RANK_FINISH || state->update_finish_required);
+                        if (chunk_needs_sync)
+                        {
+                            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaEventRecord(phase_sync_events[(size_t)chunk], storages[(size_t)chunk]->cuda_stream), status);
+                            status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamWaitEvent(coordinator_stream, phase_sync_events[(size_t)chunk], 0), status);
+                        }
+                    }
+                    status = libcubwt_cuda_safe_call(__FILE__, __LINE__, cudaStreamSynchronize(coordinator_stream), status);
+                    if (status != cudaSuccess)
+                    {
+                        for (int64_t event_chunk = 0; event_chunk < count; event_chunk += 1)
+                        {
+                            cudaEventDestroy(phase_sync_events[(size_t)event_chunk]);
+                        }
+                        return libcubwt_get_error_code(status);
+                    }
+                    phase_synchronized = true;
+                }
+            }
+
             for (int64_t chunk = 0; chunk < count; chunk += 1)
             {
                 LIBCUBWT_BWT_FORWARD_STATE * state = &states[(size_t)chunk];
@@ -2898,10 +3290,15 @@ int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, u
                     L[chunk],
                     n[chunk],
                     &indexes[(size_t)chunk],
-                    &primary_indexes[chunk]);
+                    &primary_indexes[chunk],
+                    phase_synchronized);
 
                 if (status != cudaSuccess)
                 {
+                    for (int64_t event_chunk = 0; event_chunk < count; event_chunk += 1)
+                    {
+                        cudaEventDestroy(phase_sync_events[(size_t)event_chunk]);
+                    }
                     return libcubwt_get_error_code(status);
                 }
 
@@ -2916,8 +3313,17 @@ int64_t libcubwt_bwt_device_batch(void ** device_storages, const uint8_t ** T, u
     {
         if (states[(size_t)chunk].phase == LIBCUBWT_BWT_FORWARD_PHASE_ERROR)
         {
+            for (int64_t event_chunk = 0; event_chunk < count; event_chunk += 1)
+            {
+                cudaEventDestroy(phase_sync_events[(size_t)event_chunk]);
+            }
             return libcubwt_get_error_code(states[(size_t)chunk].status);
         }
+    }
+
+    for (int64_t chunk = 0; chunk < count; chunk += 1)
+    {
+        cudaEventDestroy(phase_sync_events[(size_t)chunk]);
     }
 
     return LIBCUBWT_NO_ERROR;
